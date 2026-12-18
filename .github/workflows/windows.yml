@@ -1,0 +1,33 @@
+name: Windows x64
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B out -A x64
+      - run: cmake --build out --config Release --parallel 2
+      - run: ctest --test-dir out -C Release --output-on-failure --timeout 300
+      - run: cpack --config out/CPackConfig.cmake -C Release -B release
+      - name: Build and test setup with the pinned loader
+        if: github.event_name != 'pull_request' && vars.WINHTTP_LOADER_URL != ''
+        env:
+          LOADER_URL: ${{ vars.WINHTTP_LOADER_URL }}
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri $env:LOADER_URL -OutFile out/WINHTTP.dll
+          ./installer/build.ps1 -Loader out/WINHTTP.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DynamicShadows-Windows-x64
+          path: |
+            release/*.zip
+            release/*.zip.sha256
+            release/*-Setup.exe
+            release/*-Setup.exe.sha256
+            RELEASE-NOTES.md
+          if-no-files-found: error

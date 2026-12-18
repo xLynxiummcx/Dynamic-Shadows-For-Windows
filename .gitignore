@@ -1,0 +1,17 @@
+/build/
+/out/
+/release/
+*.zip
+
+# Local builds and IDE state
+/.vs/
+/cmake-build-*/
+/CMakeUserPresets.json
+*.user
+*.log
+
+# WARP and profile checker output when run from the repository root
+/settings-test.ini
+/profile-test/
+/gui.bgra
+/panel.bgra
