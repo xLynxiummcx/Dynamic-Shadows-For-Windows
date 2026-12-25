@@ -2,8 +2,10 @@
 // the GPU and preserve the game's ranged CB bindings.
 Ref<ID3D11ComputeShader> trackCS, packedTrackCS, newbTrackCS[2];
 Ref<Buffer> frameCB[2], trackOutput;
-TextureTarget blockers[2];
-Ref<PixelShader> retainPS;
+Ref<ShaderView> blockers[2];
+Ref<ShaderView> tileBounds[2];
+Ref<ID3D11UnorderedAccessView> tileWrites[2],blockerWrites[2];
+Ref<ID3D11ComputeShader> retainCS;
 bool retained=false,retainedLastFrame=false;
 UINT predicatedCasters=0;
 #include "geometry.inc"
@@ -25,28 +27,42 @@ struct LightPass {
     }
     ~LightPass(){restore();}
 };
+bool initBlockers(ID3DBlob* shader){
+    UINT side=std::min(nativeSide,1024u);
+    for(int i=0;i<2;i++){
+        D3D11_TEXTURE2D_DESC td{(side+7)/8,(side+7)/8,1,1,DXGI_FORMAT_R32_UINT,{1,0},D3D11_USAGE_DEFAULT,
+            D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS};
+        Ref<Texture2D> tiles;
+        if(FAILED(d->CreateTexture2D(&td,nullptr,&tiles))||
+           FAILED(d->CreateShaderResourceView(tiles.Get(),nullptr,&tileBounds[i]))||
+           FAILED(d->CreateUnorderedAccessView(tiles.Get(),nullptr,&tileWrites[i])))return false;
+        td.Width=td.Height=side;
+        Ref<Texture2D> cache;
+        if(FAILED(d->CreateTexture2D(&td,nullptr,&cache))||
+           FAILED(d->CreateShaderResourceView(cache.Get(),nullptr,&blockers[i]))||
+           FAILED(d->CreateUnorderedAccessView(cache.Get(),nullptr,&blockerWrites[i])))return false;
+    }
+    return SUCCEEDED(d->CreateComputeShader(shader->GetBufferPointer(),shader->GetBufferSize(),nullptr,&retainCS));
+}
 // Run in the isolated resolve context. Only cache the central portion of
 // the light map. The cache is rebuilt from the previous frame, never from
 // an earlier resolve of the same frame.
 ShaderView* retainBlockers(bool visible=false){
     if(resolveMesh(visible))return nullptr;
-    if(!retainPS)return nullptr;
-    auto& dest=blockers[write];
-    D3D11_VIEWPORT viewport{0,0,float(dest.w),float(dest.h),0,1};
-    c->RSSetViewports(1,&viewport);
-    c->RSSetState(raster.Get());
-    c->OMSetRenderTargets(1,dest.rt.GetAddressOf(),nullptr);
-    c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    c->VSSetShader(tri.Get(),nullptr,0);
-    c->PSSetShader(retainPS.Get(),nullptr,0);
-    c->PSSetConstantBuffers(9,1,frameCB[write].GetAddressOf());
+    if(!retainCS)return nullptr;
+    c->CSSetShader(retainCS.Get(),nullptr,0);
+    c->CSSetConstantBuffers(9,1,frameCB[write].GetAddressOf());
     ShaderView* input[]={maps[write].solid.srv.Get(),
-        validHistory && retainedLastFrame?blockers[1-write].srv.Get():nullptr};
-    c->PSSetShaderResources(9,2,input);
-    c->Draw(3,0);
-    c->OMSetRenderTargets(0,nullptr,nullptr);
+        validHistory && retainedLastFrame?blockers[1-write].Get():nullptr};
+    c->CSSetShaderResources(9,2,input);
+    ID3D11UnorderedAccessView* output[]={tileWrites[write].Get(),blockerWrites[write].Get()};
+    c->CSSetUnorderedAccessViews(2,2,output,nullptr);
+    UINT groups=(std::min(nativeSide,1024u)+7)/8;
+    c->Dispatch(groups,groups,1);
+    ID3D11UnorderedAccessView* empty[2]{};
+    c->CSSetUnorderedAccessViews(2,2,empty,nullptr);
     retained=true;
-    return dest.srv.Get();
+    return blockers[write].Get();
 }
 Ref<ID3D11UnorderedAccessView> trackView;
 // Preserve the nine CustomBuffers11 float4s and append three camera rows.
@@ -425,7 +441,7 @@ static bool compileNative(const Settings& cfg,Bytecode& b){
            compile("firstOrigin","gs_5_0",0,b.originG) &&
            compile("track","cs_5_0",0,b.tracker) &&
            compile("track","cs_5_0",2,b.packedTracker) &&
-           compile("retainBlocker","ps_5_0",0,b.retain) &&
+           compile("retainBlocker","cs_5_0",0,b.retain) &&
            compile("shadeSurface","ps_5_0",0,b.shade) &&
            compile("cut","ps_5_0",0,b.cut) &&
            compile("celestial","gs_5_0",0,b.sky) &&
@@ -464,10 +480,7 @@ bool installNative(Bytecode& b){
     }
 
     auto& shade=b.shade;auto& ps=b.cut;auto& gs=b.sky;
-    UINT side=std::min(nativeSide,1024u);
-    if(!blockers[0].make(d.Get(),side,side,DXGI_FORMAT_R32_UINT,DXGI_FORMAT_R32_UINT,{},true) ||
-       !blockers[1].make(d.Get(),side,side,DXGI_FORMAT_R32_UINT,DXGI_FORMAT_R32_UINT,{},true) ||
-       FAILED(d->CreatePixelShader(b.retain->GetBufferPointer(),b.retain->GetBufferSize(),nullptr,&retainPS)))
+    if(!initBlockers(b.retain.Get()))
         logmsg("Nearby blocker cache unavailable");
     if(FAILED(d->CreatePixelShader(shade->GetBufferPointer(),shade->GetBufferSize(),nullptr,&shadePS)) ||
        FAILED(d->CreatePixelShader(ps->GetBufferPointer(),ps->GetBufferSize(),nullptr,&cutPS)))return false;
@@ -583,7 +596,7 @@ void finishTerrain() {
     c->VSSetShader(tri.Get(), nullptr, 0);
     c->PSSetShader(shadePS.Get(), nullptr, 0);
     c->PSSetConstantBuffers(9, 1, frameCB[write].GetAddressOf());
-    ShaderView *views[] = {maps[write].solid.srv.Get(),history,nullptr,
+    ShaderView *views[] = {maps[write].solid.srv.Get(),history,history?tileBounds[write].Get():nullptr,
                            surfaces.srv.Get(), receiverDepth.srv.Get()};
     c->PSSetShaderResources(9, 5, views);
     c->Draw(3, 0);
@@ -849,7 +862,7 @@ template <typename F> void nativeDraw(int role, F draw, bool batched = false, in
             c->OMSetBlendState(dim.Get(), nullptr, mask);
             auto &prev = maps[1 - write];
             ShaderView *previousViews[] = {prev.solid.srv.Get(),
-                retainedLastFrame?blockers[1-write].srv.Get():nullptr,nullptr};
+                retainedLastFrame?blockers[1-write].Get():nullptr,retainedLastFrame?tileBounds[1-write].Get():nullptr};
             c->PSSetShaderResources(9, 3, previousViews);
             c->PSSetShader(adapted?adapted->receive.Get():receivePS[receiver].Get(), nullptr, 0);
             // Count only this replay, never include the original game draws.

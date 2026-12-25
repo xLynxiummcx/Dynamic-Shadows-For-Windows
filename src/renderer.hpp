@@ -297,7 +297,7 @@ struct Renderer {
         if (nativeReady) {
             endProbe();
             finishTerrain();
-            if(active && hasSolid && !retained && retainPS && clean){
+            if(active && hasSolid && !retained && retainCS && clean){
                 Ref<ID3DDeviceContextState> prior;
                 c->SwapDeviceContextState(clean.Get(),&prior);
                 retainBlockers();

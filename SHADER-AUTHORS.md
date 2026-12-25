@@ -1,30 +1,183 @@
-# Dynamic Shadows 2.11.0 shader author guide
+# Add Dynamic Shadows support to a Bedrock shader pack
 
-Start with an extracted Windows pack. Run the commands below from the extracted Windows x64 ZIP folder, or use the checker in `out/Release` after building from source. Restart Minecraft after changing materials or INIs.
+Start with your compiled Windows `RenderChunk.material.bin`. Dynamic Shadows reads the terrain shaders already in that file. **If the shadows look right, you can ship your pack unchanged.**
 
-| Goal | What to ship |
+## Testing a Direct3D 12 pack
+
+Start with standard graphics and a solid pillar on flat terrain. Disable **Day cycle** in F8, change the heading by 180° and check that the shadow changes sides. Repeat with your pack enabled. Check the [renderer log](docs/RENDERER.md#direct3d-12-preview) after each run.
+
+The D3D12 preview matches standard terrain layouts and reads shader metadata from Windows materials for DXIL variants. Keep the original position, UV and instance transforms. A waving plant can cast a static shadow because the caster reads the original mesh. Cutouts use the standard atlas alpha test. Custom discard rules can leave a solid silhouette.
+
+The checker, varying mappings and replay modes below describe D3D11. A passing profile check cannot confirm D3D12 compatibility.
+
+| What are you trying to do? | Start here |
 |---|---|
-| Try automatic terrain shadows | Your existing Windows RenderChunk material |
-| Adjust shadow appearance | [DynamicShadows.ini](examples/DynamicShadows.ini) with only your overrides |
-| Correct a terrain layout | Adapt [replay.ini](examples/replay.ini) or [depth.ini](examples/depth.ini) and rename it `shadowRender.ini` |
+| Check whether an existing pack works | [Inspect the material](#1-inspect-the-material) |
+| Change the look without touching shader code | [Pack settings](#pack-settings) |
+| Fix shadows that slide or repeat across chunks | [Map your varyings](#2-map-your-varyings) |
+| Preserve a custom alpha test or work without world position | [Depth mode](#depth-mode) |
+| Fix a light direction that freezes or jumps | [Camera and time](#camera-and-time) |
+| Find out why the game ignores an INI | [Discovery and priority](#discovery-and-priority) |
 
-## Try automatic detection first
+## 1. Inspect the material
 
-For example, Newb x Horizon 15.24 needs no manual profile. Its terrain signature uses WPS0 for world position, TEXCOORD0 for UV, TEXCOORD1 for light, and COLOR2.w for fog. The clock slot is detected automatically.
+Download and extract **`DynamicShadows-2.12.0-preview-Windows-x64.zip`**. The installer installs the mod. The ZIP contains the checker and examples. Open PowerShell in the folder containing `profile_check.exe`.
 
-You can ship a compatible Windows RenderChunk.material.bin with no INI files. To test automatic detection even when a manual profile exists, run
+Your pack must be extracted too. The two INIs below are optional and independent.
 
-~~~powershell
-.\profile_check.exe --auto "C:\MyPack"
+~~~text
+MyPack/
+├── manifest.json
+├── DynamicShadows.ini       # Appearance overrides
+├── shadowRender.ini         # Terrain layout
+└── renderer/
+    └── materials/
+        └── RenderChunk.material.bin
 ~~~
 
-The checker reports inferred fields for newly mapped layouts. Built-in layouts may only show program counts. In game, look for "Inferred terrain" in DynamicShadows.log. A manual profile still wins for matching shaders, including identical shaders in another installed pack.
+Set `$pack` to the folder containing your manifest. Keep this PowerShell window open for the following steps.
 
-The loader recognizes combined and split camera matrices in vertex constant buffer b0. For unfamiliar outputs it follows the coordinates used in projection, the atlas and light inputs, and distance-dependent fog alpha. A matching pixel shader must accept the same registers and components. Missing or ambiguous fog is omitted. If the other fields cannot be resolved, camera-compatible terrain can still use scene depth. Custom matrix packing, nonlinear coordinates, and unrelated effects with similar math can defeat detection. Check the rendered result before releasing your pack.
+~~~powershell
+$pack = 'C:\MyPack'
+Test-Path "$pack\renderer\materials\RenderChunk.material.bin"
+.\profile_check.exe --auto "$pack"
+~~~
 
-## Set the look of your shadows
+The first command after the assignment should print `True`. The `--auto` flag ignores manual profiles **for this check only**. Minecraft still reads installed profiles at startup.
 
-Copy [DynamicShadows.ini](examples/DynamicShadows.ini) beside the extracted pack's manifest.json. Your pack needs a Windows renderer/materials/RenderChunk.material.bin. The terrain profile below is optional. Restart Minecraft after edits.
+Here’s the output from the project’s [test material](docs/BUILD.md#reproduce-the-profile-example). Your counts and semantic names will differ.
+
+~~~text
+camera=combined world=PACKPOS2 uv=TEXCOORD6 light=LIGHT3 fog=none
+Automatic terrain VS 1, candidate PS 1, depth fallbacks 0
+Automatic inspection complete
+~~~
+
+- **VS** counts recognized replay vertex programs. **PS** counts candidate pixel programs. Built-in layouts may print counts without a mapping.
+- **Depth fallbacks** means the renderer can try reconstructing positions from depth. A successful automatic check can have zero replay programs.
+- **No usable programs** means you should check that the material contains Windows Shader Model 5 bytecode and a supported [camera layout](#camera-and-time). A profile cannot supply missing bytecode.
+
+Try the pack in a world before adding an INI. For example, Newb x Horizon 15.24 already maps `WPS0`, `TEXCOORD0`, `TEXCOORD1` and `COLOR2.w` automatically. A manual profile can override pack-specific sun behavior.
+
+## 2. Map your varyings
+
+Use **replay** if the vertex shader exports camera-relative position, atlas UVs and block/sky light. Dynamic Shadows uses these values to draw terrain into the shadow map and apply shadows to visible blocks.
+
+### From varying.def.sc to shadowRender.ini
+
+Suppose your `varying.def.sc` contains these declarations, as in the base IzH RD Reimagined 2.0 layout.
+
+~~~glsl
+vec3 v_worldPos  : TEXCOORD4;
+vec2 v_texcoord0 : TEXCOORD0;
+vec2 v_texcoord1 : TEXCOORD1;
+vec4 v_fog       : COLOR2;
+~~~
+
+Trace the assignments in your vertex shader first. The name `v_worldPos` alone cannot tell you which coordinate space it uses.
+
+| Profile key | What the vertex shader must write | In this example |
+|---|---|---|
+| `world` | XYZ in blocks, relative to the camera, after section or instance transforms and animation, before projection | `v_worldPos.xyz` |
+| `uv` | XY used to sample the block atlas. Replay tests alpha at texture and sampler slots `t1/s1`. | `v_texcoord0.xy` |
+| `light` | Block light in X and sky light in Y, each from 0 to 1 | `v_texcoord1.xy` |
+| `fog` | Optional float4 with fog coverage in W, from clear (0) to fully fogged (1) | `v_fog.w` |
+
+Copy [replay.ini](examples/replay.ini) to the pack root as **`shadowRender.ini`**. Use the semantic after each colon, including its numeric index. The declarations above produce this profile if the camera uses a combined matrix.
+
+~~~ini
+[Terrain]
+version=1
+mode=replay
+camera=combined
+world=TEXCOORD4
+uv=TEXCOORD0
+light=TEXCOORD1
+fog=COLOR2
+~~~
+
+**Three mistakes to check before compiling again**
+
+1. `world=TEXCOORD4` identifies a semantic. It doesn’t mean register 4. Use the transformed position your shader projects. Raw chunk-local XYZ makes shadows repeat in each section.
+2. Write `fog=COLOR2` for a float4. The renderer reads W itself. If the checker says `fog=none`, **omit the entire fog line**.
+3. Check each compiled variant. The requested fields must be distinct floating-point varyings. The compiler can remove unused outputs or pack components differently between stages. A source declaration alone does not guarantee a usable compiled signature.
+
+For a second layout, see [Yildirim 26.60](examples/Yildirim-26.60.ini). It carries position in `COLOR2` and fog in `COLOR3`.
+
+### Depth mode
+
+Choose [depth.ini](examples/depth.ini) when your shader lacks suitable varyings or uses custom logic to discard pixels. The renderer replays the original material from the light’s point of view, then uses scene depth to locate visible surfaces. This preserves custom cutout behavior. Light and fog fading can be limited without recognized terrain fields.
+
+~~~ini
+[Terrain]
+version=1
+mode=depth
+camera=combined
+~~~
+
+Set `camera` to match your shader. Remove **all** of `world`, `uv`, `light` and `fog` in depth mode. This path still needs a supported camera, a compatible depth target and terrain that writes depth.
+
+## 3. Validate the profile
+
+Run without `--auto` after saving `shadowRender.ini`.
+
+~~~powershell
+.\profile_check.exe "$pack"
+$LASTEXITCODE
+~~~
+
+For the test material from step 1, the complete manual mapping is shown below. Use this only with the matching test layout.
+
+~~~ini
+[Terrain]
+version=1
+mode=replay
+camera=combined
+world=PACKPOS2
+uv=TEXCOORD6
+light=LIGHT3
+~~~
+
+That profile produces the following result.
+
+~~~text
+Detected regular clock b0[10].x
+Manual vertex programs 1, pixel programs 1, unmatched 0
+Profile validation passed
+~~~
+
+Exit code **0** means the manual checker found at least one matching program of each stage and compiled the required replay stages. It cannot tell whether XYZ represents the correct space or whether shadows look right.
+
+| Result | Next step |
+|---|---|
+| `Missing or invalid profile or RenderChunk material` | Check the [file search order](#discovery-and-priority). Look for an accidental `.ini.txt` extension, duplicate keys or a replay field left in depth mode. |
+| `Automatic fallback for …` | That shader ID didn’t match the manual profile. Compare its compiled semantics and buffer size with the working variants. A profile can pass with unmatched programs. |
+| Zero matching vertex programs | Check the camera, input count, required varyings and explicit slots. Remove optional clock and jitter keys while diagnosing. |
+| Only an instanced variant fails | Compare its matrix layout and clock against the regular program. Each can use different slots. |
+
+Run the same command for every subpack with a replacement material, using its own root as `$pack`. The checker does not validate appearance overrides.
+
+## 4. Verify in Minecraft
+
+Restart Minecraft after changing a material or INI. Enter a world and press **F8**. To see which path the game actually used, run this in PowerShell.
+
+~~~powershell
+Select-String -Path "$env:LOCALAPPDATA\DynamicShadows.log" -Pattern 'Manual terrain|Inferred terrain|Resource pack shadow settings|Restored global|Original material replay'
+~~~
+
+`Manual terrain profiles` reports what the startup scan found. **`Manual terrain profile selected (replay)`** or **`(depth)`** confirms a draw used it. Automatic messages can appear alongside these because the renderer prepares fallback stages too.
+
+| Test | Expected result | If it fails |
+|---|---|---|
+| Disable **Lighting → Day cycle** and compare headings 90° and 270° at elevation 35°. | A pillar’s shadow changes sides. | Check camera packing and the selected mode. Check for pack overrides before adjusting F8. |
+| Cross a chunk boundary and turn around the pillar. | The shadow stays attached to its base. | Check section transforms, instance offsets and displacement in `world`. |
+| Put leaves in front of a sunlit wall. | Gaps in the leaves appear in the shadow. | Check atlas coordinates and alpha sampling. Try depth mode for custom discard logic. |
+| Walk from daylight into a torch-lit cave, then look toward fog. | Shadow strength follows the configured fades. | Check block/sky channel order and fog alpha. |
+| Restore **Day cycle** and compare morning, evening and night. | Direction follows the pack’s sky. | Compare regular and instanced clock slots. Check whether the pack uses a custom sun path. |
+
+## Pack settings
+
+To change only darkness and distance, copy [the small pack INI](examples/DynamicShadows.ini) beside `manifest.json`. Leave out keys that should stay under player control.
 
 ~~~ini
 [Shadows]
@@ -32,11 +185,7 @@ strength=0.50
 shadow_distance=72
 ~~~
 
-These two lines set darkness and distance in blocks. Other settings come from the player's saved F8 preferences. Use the lowercase shadow keys in the [full INI](DynamicShadows.ini), with one assignment per line. Save as UTF-8 up to 16 KiB. Unsupported keys, invalid numbers and GUI keys are ignored. The player's off switch always wins. A preset sets both resolution and distance, then explicit shadow_res and shadow_distance values take priority.
-
-The mod reads DynamicShadows.ini at the pack root, then in renderer/materials. A subpack with its own RenderChunk inherits these values and can override them in the same two locations under `subpacks/<name>`. Later files win per key.
-
-When terrain draws, both the vertex and pixel shaders must match a scanned material. Identical pairs shared by packs with different settings cannot identify a pack. Ambiguous pairs use global settings when no other pair identifies the pack. Four terrain frames without a match restore global settings. Menus do not count. F8 shows global values and saves only those values. Look for "Resource pack shadow settings applied" in DynamicShadows.log.
+This sets darkness to 0.50 and radius to 72 blocks. **F8 displays and saves the player’s global settings.** A pack can override individual values while active. It cannot turn shadows back on after the player disables them.
 
 ### Pack settings reference
 
@@ -51,122 +200,51 @@ When terrain draws, both the vertex and pixel shaders must match a scanned mater
 | `light_fade`, `cave_fade`, `fog_fade` | 0–1 | Fade near block light, under cover and in fog |
 | `azimuth`, `elevation`, `sun_tilt` | 0–360°, 10–85°, −60–60° | Heading, fixed height and daily path tilt |
 
-Numeric controls clamp to their ranges. Invalid switches and presets are ignored. To isolate terrain alignment from clock detection, set `day_cycle=0` and `elevation=35`, then compare `azimuth=90` and `azimuth=270` across restarts.
+Save as UTF-8, up to 16 KiB. Use lowercase keys, decimal points and one assignment per line. Unknown keys, GUI controls and invalid numbers are ignored. Numeric values clamp to their ranges. Explicit resolution and distance override the preset.
 
-## Describe your terrain layout
+### Subpacks and shared shaders
 
-Place shadowRender.ini beside manifest.json and DynamicShadows.ini. Either INI works independently. The loader checks these paths in order and uses the first file it finds. An invalid profile falls back to automatic detection.
+Settings merge in the order below. The last value for each key wins.
 
-1. renderer/materials/shadowRender.ini
-2. shadowRender.ini at the pack root
-3. renderer/materials/DynamicShadows.material.ini for older packs
+1. `DynamicShadows.ini`
+2. `renderer/materials/DynamicShadows.ini`
+3. `subpacks/<name>/DynamicShadows.ini`
+4. `subpacks/<name>/renderer/materials/DynamicShadows.ini`
 
-Save the profile as plain UTF-8. Use one `[Terrain]` section and one assignment per line. Names are case-sensitive. Unknown or duplicate keys invalidate the profile. Put comments starting with `;` or `#` on separate lines. The mod reads the DXBC IDs from renderer/materials/RenderChunk.material.bin at startup. You do not need to copy hashes into your profile. Restart Minecraft after changing the material or profile.
+For example, a subpack with its own material and only `strength=0.35` under `[Shadows]` inherits the base pack’s 72-block radius.
 
-~~~text
-MyPack/
-  manifest.json
-  DynamicShadows.ini
-  shadowRender.ini
-  renderer/
-    materials/
-      RenderChunk.material.bin
-~~~
+Dynamic Shadows identifies settings from the active vertex and pixel shader pair. Identical pairs in packs with different settings can be ambiguous. If no other pair identifies the pack, the renderer returns to global values after four unmatched terrain frames. Menus don’t count. Check the log for `Resource pack shadow settings applied` and `Restored global shadow settings`.
 
-For a subpack with its own RenderChunk, put shadowRender.ini at the subpack root or in its renderer/materials folder. The base profile does not automatically cover a replacement material.
+## Camera and time
 
-## Choose a mode
+Both modes require Shader Model 5 terrain with a vertex constant buffer at `b0`. The manual matcher treats four inputs as regular terrain and seven or eight as instanced terrain. Slots below count float4 values from the start of the bound buffer range.
 
-Use **replay** when you export camera-relative positions. The example below matches the base IzH RD Reimagined 2.0 layout. Substitute the actual uppercase semantic names and numeric indices from your compiled Windows vertex outputs.
+| `camera` | Slots 0–3 | Slots 4–7 | Slots 8–11 |
+|---|---|---|---|
+| `combined` | View-projection | Section model for regular terrain | Shader-specific |
+| `split` | Projection | View | Section model for regular terrain |
 
-~~~ini
-[Terrain]
-version=1
-mode=replay
-camera=combined
-world=TEXCOORD4
-uv=TEXCOORD0
-light=TEXCOORD1
-fog=COLOR2
-~~~
+**Leave clock keys out first.** Detection runs per vertex program. The renderer searches for a named time uniform such as `BUILTIN_MinecraftTimeOfDay` or a recognizable circular time calculation. Animation math can look similar.
 
-| Key | Meaning |
-|---|---|
-| world | Camera-relative XYZ in a float3 or the first three lanes of a float4, including animated displacement |
-| uv | Atlas coordinates in XY. Cutouts use the atlas at t1/s1 |
-| light | Torch and sky levels in XY, normalized to 0–1 |
-| fog | Optional float4 with fog amount in alpha. Omit if unavailable |
+If a regular program stores time at byte offset 352, divide by 16 to get slot 22. Set `clock=22` only if `b0[22].x` holds time in turns from noon. Sunset is 0.25, midnight 0.5 and sunrise 0.75. Use `batch_clock` for instanced programs. Omit a key if that type of program uses different slots across variants.
 
-For example, the replay profile above describes these HLSL vertex outputs. Keep the values live through compilation and inspect the compiled signature for each variant.
-
-~~~glsl
-//varying.def.sc
-    vec3 v_worldPos  : TEXCOORD4;
-    vec2 v_texcoord0      : TEXCOORD0;
-    vec2 v_texcoord1     : TEXCOORD1;
-    vec4 v_fog     : COLOR2;
-~~~
-
-The index in `TEXCOORD4` is a semantic index. The compiler chooses the physical register. A different pack can use [COLOR2 for position](examples/Yildirim-26.60.ini) instead.
-
-The fields must be distinct. Replay needs float varyings and matching physical register packing. If you store raw local coordinates in TEXCOORD3 and the transformed position in a different field, set world to that transformed field.
-
-Use **depth** when the vertex outputs lack suitable fields, or your pixel shader has its own cutout logic. This requests the original material replay and full-screen scene-depth path. Omit world, uv, light and fog.
-
-~~~ini
-[Terrain]
-version=1
-mode=depth
-camera=combined
-~~~
-
-## Camera and optional registers
-
-**Leave clock and batch_clock out by default.** The mod looks for time of day separately in each terrain vertex program, including instanced variants. Run profile_check.exe to see detected slots. Only add an explicit slot if detection fails or picks the wrong value. An explicit slot takes priority for that type of draw.
-
-The loader checks for a named time-of-day uniform such as BUILTIN_MinecraftTimeOfDay. If names are missing, it looks for a value converted from turns to radians and used for a circular path. Animation math can look similar. Shaders that hide the calculation, use another buffer or component, or omit time entirely may need sky lighting or a fixed direction instead. The generic clock reader supports the X component of a float4 slot in vertex buffer b0.
-
-Both modes require a Shader Model 5 Windows D3D11 terrain vertex shader with 4, 7 or 8 inputs and a vertex constant buffer at b0. The mod treats the 7 and 8 input forms as instanced. All register numbers below are zero-based float4 slots relative to the bound b0 range.
-
-| Setting | Layout |
-|---|---|
-| camera=combined | View-projection in slots 0–3. Non-instanced section model in 4–7 |
-| camera=split | Projection in 0–3 and view in 4–7. Non-instanced section model in 8–11 |
-| clock=22 | Optional example. Read non-instanced time of day from slot 22, component X |
-| batch_clock=6 | Optional example. Read instanced time of day from slot 6, component X |
-| jitter=12 | Optional split camera correction for the depth path. XY at slot 12 offsets projection row 2 by +X and −Y. Choose a slot after the matrices |
-
-Use the actual slots for your shader. Divide a byte offset by 16 to get the slot. Clock slots must be below 4096 and jitter below 64. All must fit in the declared buffer, follow the camera matrices and avoid overlapping the model. Jitter cannot share a clock slot. Time is in turns from noon, with sunset at 0.25 and midnight at 0.5. Omit the clock keys when slots vary between programs. The mod can still use an automatically recognized terrain clock, sky or fixed direction. A manual clock uses the configured sun path. Leave the automatic Newb profile in place if you want its special sun and moon angles.
+- Clock slots must fit the buffer and be below 4096. Avoid camera and model matrices. A manual clock uses the configured sun path.
+- For split cameras only, `jitter=12` reads XY from slot 12 for a projection correction on the depth path. Use the actual slot, below 64 and distinct from clock slots. Omit it unless the shader needs that correction.
 
 ## Discovery and priority
 
-The loader checks extracted resource_packs and development_resource_packs in the game data directory, %APPDATA%\Minecraft Bedrock and its Users\*\games\com.mojang folders. It also checks the game data\renderer\materials directory. For a custom launcher or a zipped pack, place the profile and an identical copy of the Windows material together in a subdirectory such as mods\DynamicShadows\profiles\MyPack under the game directory. The profile reader does not open archives. It scans only profiles up to 4 KiB and materials up to 64 MiB.
+The mod scans extracted `resource_packs` and `development_resource_packs` under the game’s `data` directory, `%APPDATA%\Minecraft Bedrock` and its `Users\*\games\com.mojang` folders. It also checks the game’s `data\renderer\materials`.
 
-For draws with matching vertex and pixel profiles, the declared mode takes priority. The regular detector remains available when a profile is absent, invalid, conflicting, missing a required field, or rejected by replay compilation. A conflicting declaration for the same shader ID disables that ID's manual match for the session. Some draws can be skipped during shader warm-up. The renderer still needs compatible render targets and depth writes. A valid declaration with incorrect coordinate meanings can give wrong shadows.
+For a custom launcher or archived pack, put an identical Windows `RenderChunk.material.bin` and the profile together in `mods\DynamicShadows\profiles\MyPack\` under the game directory. The scanner can’t open archives. The material size limit is 64 MiB.
 
-## Validate before distribution
+**Profiles use the first existing file.** Unlike appearance settings, profiles do not merge.
 
-From PowerShell run the included checker against the pack root or its renderer/materials folder.
+1. `renderer/materials/shadowRender.ini`
+2. `shadowRender.ini`
+3. `renderer/materials/DynamicShadows.material.ini` (legacy)
 
-~~~powershell
-.\profile_check.exe "C:\MyPack"
-~~~
+Use UTF-8 up to 4 KiB, one `[Terrain]` section and one assignment per line. Keys are case-sensitive. Put comments on separate lines starting with `;` or `#`. Unknown or repeated keys invalidate the profile. An invalid higher-priority file sends the renderer back to automatic detection.
 
-In manual mode the checker reports unique matched vertex and pixel programs and unmatched IDs. It compiles opaque and cutout stages for replay profiles. It exits with a nonzero code if the files are invalid, either stage has no matches, or replay compilation fails. Review unmatched programs even if validation passes. A passing check cannot validate coordinate meanings or the final image.
+A replacement material in a subpack needs its own profile if automatic detection fails. The scanner reads compiled shader IDs at startup. Identical shader IDs in another pack share the mapping. Conflicting profiles disable manual matching for the affected IDs until restart.
 
-In `%LOCALAPPDATA%\DynamicShadows.log` look for "Manual terrain profiles" at startup, then "Manual terrain profile selected" in a world. Automatic layout messages can also appear because fallback stages are prepared independently. Remove the profile and restart to return to automatic detection.
-
-### Read the results
-
-- **Automatic terrain VS** counts recognized replay vertex programs. **Candidate PS** counts possible pixel programs. A successful automatic check can report only depth fallbacks. It does not guarantee that a particular pair will run.
-- **Automatic fallback for** identifies a program outside the manual mapping. Compare its compiled inputs, outputs and buffer length with the mapped variants. Check instanced draws separately.
-- **Missing or invalid profile or RenderChunk material** means the checker could not load the manual inputs. Check the directory, file priority, spelling and size limits. Use `--auto` if you have no profile.
-- Run the checker separately on each subpack that replaces the material. The checker inspects terrain only. Check pack settings in game.
-
-### In-world checklist
-
-1. Start with fixed lighting. Walk across chunk boundaries and compare a raised block's shadow from two camera angles. Sliding or repeating shadows suggest incorrect world coordinates or camera packing.
-2. Check leaves against a wall. A solid rectangle suggests a UV or alpha-test mismatch. Try depth mode for custom discard logic.
-3. Compare open sky, a torch-lit cave and distant fog. Check the order of the light channels and the meaning of fog alpha.
-4. Enable the day cycle. Check both sides of noon and a night scene. If time jumps as sections change, compare regular and instanced clock slots.
-5. Switch back to stock terrain and verify global settings return. Check the log for conflicting profiles if other installed packs share bytecode.
+[Player setup](README.md) · [Renderer and pack-specific notes](docs/RENDERER.md) · [Build from source](docs/BUILD.md)

@@ -1,70 +1,105 @@
-# Dynamic Shadows for Minecraft Bedrock on Windows
+# Dynamic Shadows for Minecraft Bedrock
 
-Experimental terrain shadow mod for **Minecraft**. This is a port of [dynamicShadows](https://github.com/fairytail-s/Dynamic-Shadows) for windows. Tested on **Minecraft 1.26.71**.
+Terrain casts shadows that follow the sun and moon. Use **F8** to change their distance, softness, color and direction while you play. You can use the built-in terrain or a compatible Windows shader pack.
+
+**2.12.0-preview** · Windows x64 · Minecraft Bedrock GDK 1.26.50+ · Direct3D 11 and experimental Direct3D 12
+
+[Install](#recommended-installation) · [Tune shadows](#settings) · [Troubleshoot](#troubleshooting) · [Develop a shader pack](SHADER-AUTHORS.md) · [Changelog](CHANGELOG.md)
+
+> Use standard graphics. See the [D3D12 preview limits](docs/RENDERER.md#direct3d-12-preview). RTX and Vibrant Visuals are unsupported. This experimental build targets terrain. Entities, first-person hands and translucent blocks do not cast shadows.
 
 ## Recommended installation
 
-1. Download **`DynamicShadows-2.11.0-Setup.exe`** from **GitHub Releases**. This single file includes the loader and Dynamic Shadows.
-2. Close Minecraft and run the installer. It looks for the GDK installation under `XboxGames`. If needed, click **Browse** and select `Minecraft.Windows.exe`.
-3. Click **Install**, review the files and confirm. Setup places `WINHTTP.dll` beside the game executable and `DynamicShadows.dll` in `mods`. It preserves your settings and other mods.
-4. Launch Minecraft. Enter a world, wait a few seconds for shader compilation, then press **F8** and check for **Terrain detected**.
+Using LeviLauncher? [Import the DLL directly](#levilauncher-for-windows) and skip setup.
 
-The installer and loader are unsigned. The loader runs DLLs in the game's `mods` folder at startup. Use only files you trust.
+1. Open [GitHub Releases](https://github.com/xLynxiummcx/Dynamic-Shadows-For-Windows/releases) and download **`DynamicShadows-2.12.0-preview-Setup.exe`** from Assets. The EXE includes everything needed for a new install.
+2. Close Minecraft. Run setup and check the folder. If the detected path is wrong or blank, click **Browse** and select the game’s `Minecraft.Windows.exe`.
+3. Click **Install**. Review the files setup will add or replace, then confirm.
+4. After setup verifies the files, leave it open and launch Minecraft. At the main menu, select **Check load** in setup.
 
-### Manual installation and shader tools
+![Setup showing the detected Minecraft folder and the two DLLs it installs](docs/setup.png)
 
-If you already use a compatible loader, download `DynamicShadows-2.11.0-Windows-x64.zip`. Close the game, back up any previous `DynamicShadows.dll` outside the mods folder and copy the new DLL into `mods`. The ZIP excludes the loader.
+Setup and the loader are unsigned. The loader runs DLLs in the game’s `mods` folder at startup. Only use mods you trust.
 
-**Shader developers** can find `profile_check.exe`, the [terrain guide](SHADER-AUTHORS.md) and [example INIs](examples/) in the ZIP. Start with automatic detection.
+**Check it in a world.** Stand next to a wall or pillar outdoors during the day. Allow a few seconds for shader compilation, then press **F8**. Look for **Terrain detected** at the top of the panel. If the sun is directly overhead, try the [fixed-light test](#fixed-light-test).
 
-### Updates and removal
+### LeviLauncher for Windows
 
-Run setup again to update. It skips identical files and saves replacements under `%LOCALAPPDATA%\DynamicShadows\Backups`. To roll back, close Minecraft and restore the original files to their matching paths. To uninstall, remove `mods\DynamicShadows.dll`. Keep the loader if other mods need it. If setup replaced a previous loader, restore it from the backup.
+1. Close Minecraft. Download `DynamicShadows-2.12.0-preview-Windows-x64.zip` from **Releases → Assets** and extract `DynamicShadows.dll` from the top level of the ZIP.
+2. In [LeviLauncher](https://levimc.org/LeviLauncher/guide/mods-integrations?platform=windows), select your Minecraft **GDK 1.26.50+** instance. If another loader already loads Dynamic Shadows in this instance, disable that copy first.
+3. Click **Import** and select the extracted DLL. Set **Name** to `DynamicShadows` and **Version** to `2.12.0-preview`. LeviLauncher automatically sets **Type** to `preload-native` when you import a DLL.
+4. Confirm the import, enable the mod and launch that instance with standard graphics. Direct3D 12 support is experimental. Enter a world, wait a few seconds and press **F8** to check for **Terrain detected**.
 
-RTX and Vibrant Visuals are unsupported. Shadows cover submitted terrain geometry. Culled chunks may leave gaps and cached shadows may briefly persist after edits. Entities, hands and translucent casters are outside this build.
+This method is unverified in-game. To remove the mod, close Minecraft and remove DynamicShadows in LeviLauncher.
+
+### Already have a loader?
+
+Download `DynamicShadows-2.12.0-preview-Windows-x64.zip` instead. Close the game and back up the old mod outside `mods`. With a compatible loader already installed, copy only `DynamicShadows.dll` into `mods`. The ZIP also contains [shader development tools](SHADER-AUTHORS.md).
+
+The recommended installer creates this layout. The manual ZIP omits the loader.
+
+~~~text
+Content/
+├── Minecraft.Windows.exe
+├── WINHTTP.dll
+└── mods/
+    └── DynamicShadows.dll
+~~~
 
 ## Settings
 
-Press **F8** while Minecraft has focus. Open the pause menu first if the game captures your mouse. Choose **Apply & save** to write `%LOCALAPPDATA%\DynamicShadows.ini` and resume rendering to see changes. F8 or Esc hides the panel. Reset on the GUI tab affects only the panel. On other tabs it loads all defaults.
+![F8 Quality panel with the Balanced preset selected](docs/quality.png)
 
-Use Tab or Shift+Tab to switch pages, Up/Down to select a row, Left/Right to adjust it, Space to toggle and Enter to apply. Turn off Follow day cycle to edit Fixed elevation.
+If Minecraft captures the mouse, pause first. Click **Apply & save**, then resume the world so the renderer can apply your changes. **F8** or **Esc** hides the panel. It won’t save pending edits.
 
-The DLL uses Balanced defaults with no file. For manual edits, copy DynamicShadows.ini to %LOCALAPPDATA%\DynamicShadows.ini if needed and restart Minecraft after edits. Use decimal points. Boolean switches accept 0 or 1. The panel rewrites this file with explicit resolution and distance values. Remove both overrides if you want to change only the preset number by hand.
+| What you want | Where to start |
+|---|---|
+| Better frame rate | **Quality → Fast**. Reduce **Distance** if you only need nearby shadows. |
+| Sharper nearby detail | Reduce **Distance** at the same **Resolution**. A larger area spreads the same map over more blocks. |
+| Softer edges or lighter shadows | Increase **Quality → Softness** or reduce **Color → Darkness**. |
+| Fewer speckles on flat surfaces | Raise **Quality → Depth bias** a little. Lower it if shadows pull away from blocks. |
+| Less shadow near torches or inside caves | Increase **Fading → Near lights** or **Underground**. |
+| A smaller panel in another corner | Change **GUI → Size** and **Position**. Reset on this tab affects only the panel. On any other tab, Reset loads all defaults. |
 
-| preset | Quality | Map size | Radius in blocks |
-|---|---|---:|---:|
-| 0 | Performance | 1024 | 56 |
-| 1 | Balanced | 1536 | 80 |
-| 2 | High | 2048 | 96 |
-| 3 | Ultra | 3072 | 128 |
+| Quality preset | INI value | Shadow map | Radius |
+|---|---:|---:|---:|
+| Fast | 0 | 1024 × 1024 | 56 blocks |
+| Balanced (default) | 1 | 1536 × 1536 | 80 blocks |
+| High | 2 | 2048 × 2048 | 96 blocks |
+| Ultra | 3 | 3072 × 3072 | 128 blocks |
 
-Remove the leading semicolon on shadow_res or shadow_distance to override the preset. Larger radii reduce detail at a given resolution. Strength, RGB tint, cave_fade, light_fade and fog_fade range from 0 to 1. shadow_softness ranges from 0.25 to 3. Raise depth_bias if flat surfaces show speckles.
+**Keyboard** — Tab or Shift+Tab changes tabs. Up and Down select a row. Left and Right change a value. Enter applies the changes.
 
-Pack authors can override individual shadow settings using a [pack INI](examples/DynamicShadows.ini). F8 always edits global preferences. The global off switch takes priority.
+**Manual edits** — Close Minecraft and open `%LOCALAPPDATA%\DynamicShadows.ini`. If it doesn’t exist, save once from F8 or copy the [default INI](DynamicShadows.ini) there. F8 writes explicit `shadow_res` and `shadow_distance` values. Remove both lines to let `preset` control them again.
 
 ## Troubleshooting
 
-| Symptom | What to check |
+### Fixed-light test
+
+Open **F8 → Lighting**, turn **Day cycle** off, set **Elevation** to 35° and **Heading** to 90°, then apply. Next, change **Heading** to 270° and apply again. A pillar’s shadow should move to the opposite side. If it does, terrain shadows work. Investigate the pack’s sky or clock, then turn **Day cycle** back on.
+
+| What you see | Next step |
 |---|---|
-| Waiting for terrain | Enter a world, wait for compilation, then try stock terrain with custom packs disabled after a restart. |
-| No recent sky or stationary shadows | Disable Follow day cycle and set a fixed elevation. Check the pack's terrain clock or sky draw. |
+| F8 does nothing | Focus the game. Check the folder layout above and look for `DynamicShadows 2.12.0-preview loaded` in `%LOCALAPPDATA%\DynamicShadows.log`. If the log didn’t update, check the loader and game folder first. |
+| **Waiting for terrain** | Normal in menus and when rendering pauses. Resume play and look at nearby blocks. If it persists, disable packs that replace terrain, restart and test again. |
+| **Terrain detected / No shadow pass** | D3D12 recognized terrain draws but hasn’t recorded a recent shadow pass. Try standard graphics with stock terrain. Compare 1× and 4× anti-aliasing if available and check the log for `D3D12 terrain pass` before leaving the world. |
+| **No recent sky** | Try the fixed-light test. The renderer saw terrain but couldn’t track a recent sky draw or clock. |
+| **Pack overrides** | F8 edits global values. The active pack can override individual settings. Your global **Shadows** switch always wins. |
+| **D3D12 device unavailable** | Check that Minecraft uses the default adapter. Setup does not switch graphics APIs. Try D3D11 if available. |
+| A shadow vanishes when you turn or lingers after an edit | Minecraft can stop drawing hidden chunks. The renderer briefly reuses nearby geometry. See [coverage limits](docs/RENDERER.md#coverage-and-limitations). |
 
-For bug reports, include the game version, graphics mode, DLL combination, pack and subpack, steps to reproduce and relevant log lines. Remove personal paths. See [renderer notes](docs/RENDERER.md) for detection, caching, depth fallback and pack-specific limitations.
+For a bug report, include the game version, F8 status, pack and subpack names, whether the problem occurs with stock terrain, and relevant log lines with personal paths removed.
 
-## Build, test and package
+## Update or uninstall
 
-Use Windows x64, CMake 3.22 or newer, Visual Studio C++ tools with C++17 support and a Windows SDK. Run from the source root in PowerShell.
+Run setup again to update. It skips identical files and backs up replacements under `%LOCALAPPDATA%\DynamicShadows\Backups`.
 
-~~~powershell
-cmake -S . -B out -A x64
-cmake --build out --config Release
-ctest --test-dir out -C Release --output-on-failure
-cpack --config out/CPackConfig.cmake -C Release -B release
-.\installer\build.ps1 -Loader "$env:USERPROFILE\Downloads\WINHTTP.dll"
-~~~
+To remove shadows, close Minecraft and choose **Remove mod** in setup. It backs up and removes `mods\DynamicShadows.dll` while keeping `WINHTTP.dll`, settings and other mods. For LeviLauncher, disable or remove the imported mod in the launcher. To roll back an update, restore the backed-up files to their matching paths.
 
-The last command requires the separately supplied loader with the SHA-256 pinned in the build script. It builds and tests the recommended EXE. The installer, manual ZIP and checksums go in `release/`. See [release notes](RELEASE-NOTES.md) for the asset list. The automated tests use D3D11 WARP and synthetic fixtures. Check appearance and performance in Minecraft before publishing.
+## Project
 
-## License
+[Build and test](docs/BUILD.md) · [Renderer notes](docs/RENDERER.md) · [Release notes](RELEASE-NOTES.md)
 
-This port adapts Dynamic-Shadows (Sun.cpp, Sun.hpp, settings and lighting behavior) and the local CustomBuffers11 renderer (Direct3D dispatch, shader profiles, terrain replay and shadow filtering). Both projects carry the same MIT license reproduced in [LICENSE](LICENSE).
+This Windows port adapts [Dynamic-Shadows](https://github.com/fairytail-s/Dynamic-Shadows) and the CustomBuffers11 renderer. Both projects share the [MIT license](LICENSE).
+
+Dynamic Shadows has been tested on Minecraft **1.26.50** and **1.26.60**. Setup shows a version warning only if Minecraft is older than **1.26.50** or the version cannot be determined.

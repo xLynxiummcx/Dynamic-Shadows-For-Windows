@@ -94,7 +94,7 @@ struct Index {
             conflicts.insert(key);
         }
     }
-    bool load(const fs::path& dir,UINT pack=0,const fs::path& root={}){
+    bool load(const fs::path& dir,UINT pack=0,const fs::path& root={},void (*inspect)(std::string_view,bool)=nullptr){
         std::error_code ec;
         auto path=dir/L"shadowRender.ini";
         if(!root.empty() && !fs::exists(path,ec) && !ec)path=root/L"shadowRender.ini";
@@ -105,12 +105,13 @@ struct Index {
         if(!ec && (text.empty() || !std::ifstream(path,std::ios::binary).read(text.data(),text.size()) || !parse(text,profile))){
             logmsg("Invalid terrain profile, using automatic detection");
         }
-        if(!profile.camera && packs.configs.size()==1)return false;
+        if(!inspect && !profile.camera && packs.configs.size()==1)return false;
         auto file=dir/L"RenderChunk.material.bin";
         size=fs::file_size(file,ec);
         if(ec || size<32 || size>64*1024*1024)return false;
         std::string data(size,'\0');
         if(!std::ifstream(file,std::ios::binary).read(data.data(),data.size()))return false;
+        if(inspect)inspect(data,false);
         bool found=false;
         for(size_t i=0;(i=data.find("DXBC",i))!=data.npos;i+=4){
             if(data.size()-i<32)break;
@@ -167,7 +168,7 @@ struct Index {
     }
 };
 inline Index index;
-inline void discover(const fs::path& game){
+inline void discover(const fs::path& game,void (*inspect)(std::string_view,bool)=nullptr){
     auto each=[](const fs::path& root,auto visit){
         std::error_code ec;
         for(fs::directory_iterator it(root,ec),end;!ec && it!=end;it.increment(ec))
@@ -204,7 +205,7 @@ inline void discover(const fs::path& game){
         storage(root);
         each(root/L"Users",[&](const fs::path& user){storage(user/L"games/com.mojang");});
     }
-    for(auto& [dir,material]:materials)index.load(dir,material.group,material.root);
+    for(auto& [dir,material]:materials)index.load(dir,material.group,material.root,inspect);
     char message[128];
     sprintf_s(message,"Pack shadow settings: %zu configurations, %zu shader IDs",index.packs.configs.size()-1,index.packs.stages.size());
     logmsg(message);

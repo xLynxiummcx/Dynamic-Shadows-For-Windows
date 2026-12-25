@@ -2,6 +2,29 @@
 
 [Installation and controls](../README.md) · [Terrain profiles](../SHADER-AUTHORS.md)
 
+## Direct3D 12 preview
+
+The game selects the graphics API. Use standard graphics on the default adapter. Open `%LOCALAPPDATA%\DynamicShadows.log` after entering a world.
+
+| Log entry | What it confirms |
+|---|---|
+| `Observed D3D12 swap chain` | The game presented a D3D12 frame. |
+| `D3D12 terrain pipeline matched` | The renderer recognized a terrain pipeline and created its shadow caster. |
+| `D3D12 terrain shadow map resolved` | A command list recorded the shadow pass. Check the result visually with fixed light. |
+| `D3D12 SunMoon direction captured` | The GPU returned a valid sun or moon direction for use across command lists. |
+
+The match and resolve messages appear once per session. F8 keeps the last confirmed light source for two seconds across extra presents. After that, recent terrain draws without a resolve show **No shadow pass**. With no recent terrain activity, the panel returns to **Waiting for terrain**.
+
+The renderer replays direct indexed and non-indexed draws into a light-space depth map. It reconstructs terrain positions from a separate camera depth buffer and adjusts the expected depth at each shadow texel using the local surface slope. A weighted 3×3 filter expands to 5×5 for softer shadows.
+
+With Day cycle enabled, a recognized terrain clock takes priority. Otherwise, terrain uses a SunMoon draw recorded earlier on the same command list. If the sky draws later or on another list, its direction becomes available when the game recycles the sky command allocator. The renderer falls back to fixed lighting when the last sample is more than eight presents old. Disabling Day cycle always selects fixed lighting.
+
+The viewport can cover part of the target, including an offset region. The color and depth textures must have matching dimensions and sample counts. Each terrain draw also writes to a single-sample camera depth buffer. The final shadow pass tests that depth against the original game depth without writing to it. This adds GPU work and can leave small differences at MSAA edges. The log records the sample count when a pass starts for the first time or changes sample count. Terrain color passes using an EQUAL depth test after a depth prepass can cast shadows. Surfaces facing away from the light retain ambient shading. When the first draw provides a section model matrix, the renderer aligns shadow texels to the section grid to reduce shimmer during camera motion. Instanced draws without a model matrix cannot supply this anchor.
+
+Indirect draws, pipeline streams, RTX and Vibrant Visuals are outside preview coverage. Missing chunks can cause gaps because D3D12 does not reuse earlier geometry. D3D11 fog, cave and torch fades are unavailable.
+
+The remaining sections cover Direct3D 11.
+
 ## Startup
 
 A background worker compiles HLSL bytecode. The render thread creates GPU resources at frame boundaries and queues opaque and cutout stages as vertex layouts appear. Draws continue during compilation, so shadows can take a few seconds to appear. Settings take effect when replacement resources are ready. The renderer supports single-threaded D3D11 devices.
@@ -10,11 +33,11 @@ A background worker compiles HLSL bytecode. The render thread creates GPU resour
 
 Recognized terrain shader pairs use the custom caster and receiver stages with their existing constant-buffer layouts. On single-sample targets the renderer records visible terrain and shades it once with the current frame's map. This costs about 40 MiB of extra GPU memory at 1080p. Multisampled or unsupported recording targets retain the previous-map path with up to one frame of lag. Section alignment corrects only sub-milliblock rounding errors. If an unfamiliar terrain shader appears alongside a recognized pair, the renderer requests a shared depth pass on the next frame. Some casters may be missing during that transition. The F8 settings apply to both paths.
 
-For unpaired terrain shaders and failed custom stage builds, the D3D11.1 fallback copies terrain camera constants, substitutes a light camera and replays the original vertex and pixel shaders into a depth map. This preserves the material's own cutout logic. A full-screen pass reconstructs positions from scene depth and applies shadows to the rendered colors. It uses the current terrain map.
+For unpaired terrain shaders and failed custom stage builds, the D3D11.1 fallback substitutes a light camera and replays the original vertex and pixel shaders into a depth map. It reuses the projection across terrain sections while updating each draw's model and material constants. This preserves the material's own cutout logic. A full-screen pass reconstructs positions from scene depth and applies shadows to the rendered colors. It reads compatible depth buffers directly after unbinding them from depth writes. Other depth buffers use a temporary copy.
 
 Only submitted geometry can cast shadows. Culled chunks can leave gaps. Multisampled depth uses sample zero, so edges can differ from per-sample shading. Torch, cave and fog fading depend on recognized shader outputs. Light direction still depends on a supported shader clock or celestial draw. This build has no direct game clock hook. If the sky and clock are unavailable, try fixed lighting.
 
-Direct3D 12, Vibrant Visuals, RTX, entity and first-person hand shading, translucent casters, cascades, visible sun repositioning and the Android settings menu are outside this build.
+Vibrant Visuals, RTX, entity and first-person hand shading, translucent casters, cascades, visible sun repositioning and the Android settings menu are outside this build.
 
 The mod temporarily clears D3D11 camera predication for light-space draws and restores it for the game and visible receivers. The predicated counter in the renderer log counts draws that had a predicate bound. It cannot tell whether the GPU would have skipped them. The mod cannot replay terrain Minecraft never submits.
 
@@ -29,6 +52,8 @@ In DynamicShadows.log, reservedVertices counts live vertex reservations. replayP
 ### Depth fallback
 
 Without mesh replay, the renderer can retain nearby blocker depths in two textures using up to 8 MiB total. Cached ground shadows last for 12 rendered terrain frames and fade out by frame 21. Coverage fades between 16 and 24 blocks, limited by the central 1024 texels of the map. The renderer keeps mesh replay out of this history to prevent stale geometry from extending its own lifetime.
+
+DX11 also records the highest projected surface in each 8×8 group of shadow texels. These summaries use up to 128 KiB across two frames. On level ground, the renderer skips filtering when every group touched by the filter is too low to cast a shadow. A group with a retained blocker always takes the full filter path. Shadow resolution, softness and distance settings are unchanged.
 
 ## Pack-specific behavior
 

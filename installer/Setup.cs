@@ -1,4 +1,6 @@
 using System;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -8,10 +10,91 @@ using System.Reflection;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("Dynamic Shadows Setup")]
-[assembly: AssemblyVersion("2.11.0.0")]
+[assembly: AssemblyVersion("2.12.0.2")]
 static partial class Setup {
-    const string Game = "Minecraft.Windows.exe", Title = "Dynamic Shadows 2.11.0";
+    const string Game = "Minecraft.Windows.exe", Title = "Dynamic Shadows 2.12.0 preview";
     const string Shadow = @"mods\DynamicShadows.dll", Loader = "WINHTTP.dll";
+
+    const string Family = "Microsoft.MinecraftUWP_8wekyb3d8bbwe";
+    const int MoreData = 122;
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+    static extern int GetPackagesByPackageFamily(string family,ref uint count,
+        [Out] IntPtr[] names,ref uint length,IntPtr buffer);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]
+    static extern int GetPackagePathByFullName(string name,ref uint length,StringBuilder path);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern uint GetFinalPathNameByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file,
+        StringBuilder path,uint length,uint flags);
+
+    // The registered WindowsApps directory can be a junction into XboxGames.
+    static string GameFolder(string folder) {
+        try {
+            using (var file = File.Open(Path.Combine(folder,Game),FileMode.Open,FileAccess.Read,
+                                        FileShare.ReadWrite | FileShare.Delete)) {
+                var path = new StringBuilder(32768);
+                uint n = GetFinalPathNameByHandle(file.SafeFileHandle,path,(uint)path.Capacity,0);
+                string value = path.ToString();
+                if (n > 0 && n < path.Capacity && value.StartsWith(@"\\?\") && value.Length>6 && value[5]==':')
+                    return Path.GetDirectoryName(value.Substring(4));
+            }
+        } catch (IOException) {} catch (UnauthorizedAccessException) {}
+        return folder;
+    }
+
+    static string RegisteredFolder() {
+        try {
+            uint count=0,length=0;
+            if (GetPackagesByPackageFamily(Family,ref count,null,ref length,IntPtr.Zero)!=MoreData ||
+                count==0 || length==0) return null;
+            var names=new IntPtr[count];
+            var buffer=Marshal.AllocHGlobal(checked((int)length*2));
+            try {
+                if (GetPackagesByPackageFamily(Family,ref count,names,ref length,buffer)!=0) return null;
+                for (int i=0;i<count;i++) {
+                    string name=Marshal.PtrToStringUni(names[i]);
+                    uint n=0;
+                    if (GetPackagePathByFullName(name,ref n,null)!=MoreData) continue;
+                    var path=new StringBuilder((int)n);
+                    if (GetPackagePathByFullName(name,ref n,path)==0 &&
+                        File.Exists(Path.Combine(path.ToString(),Game))) return GameFolder(path.ToString());
+                }
+            } finally { Marshal.FreeHGlobal(buffer); }
+        } catch (EntryPointNotFoundException) {}
+        return null;
+    }
+
+    static void VerifyInstalled(string root) {
+        CheckPath(Path.Combine(root,"mods"),true);
+        foreach (string name in new[]{Shadow,Loader}) {
+            string path=Path.Combine(root,name);
+            CheckPath(path,false);
+            if (!File.Exists(path) || !File.ReadAllBytes(path).SequenceEqual(Resource(name)))
+                throw new IOException("The installed file is missing or has changed.\n" + path +
+                    "\nClose Minecraft and run setup again.");
+        }
+    }
+
+    static string CheckRunningGame(Process game) {
+        string folder=GameFolder(Path.GetDirectoryName(game.MainModule.FileName));
+        VerifyInstalled(folder);
+        string log=Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"DynamicShadows.log");
+        string prefix="["+game.Id+"] ";
+        if (File.Exists(log) && File.GetLastWriteTimeUtc(log)>=game.StartTime.ToUniversalTime()) {
+            string[] lines=File.ReadAllLines(log).Where(line=>line.StartsWith(prefix,StringComparison.Ordinal)).ToArray();
+            if (lines.Any(line=>line.Contains("Settings panel ready (F8)")))
+                return "Dynamic Shadows loaded in the running game. Press F8 in a world.\n\n"+folder;
+            if (lines.Length>0)
+                return "The mod started but the F8 panel is not ready. Check the latest message.\n\n"+lines.Last()+"\n\n"+log;
+        }
+        return "Both files match in the running game's folder, but startup is not confirmed. Wait for the main menu and check again.\n\n"+folder+"\n\nStartup log\n"+log;
+    }
+
+    static readonly Version MinimumGameVersion = new Version(1, 26, 50);
+
+    static bool SupportsGameVersion(string value) {
+        Version version;
+        return Version.TryParse(value, out version) && version >= MinimumGameVersion;
+    }
 
     static byte[] Resource(string name) {
         using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(Path.GetFileName(name)))
@@ -28,6 +111,41 @@ static partial class Setup {
             if ((attr & FileAttributes.ReparsePoint) != 0 || ((attr & FileAttributes.Directory) != 0) != directory)
                 throw new IOException("Unexpected file, folder or link at " + path);
         } catch (FileNotFoundException) {} catch (DirectoryNotFoundException) {}
+    }
+
+    static string BackupFolder(string backups) {
+        return Path.Combine(backups,DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + "-" + Guid.NewGuid().ToString("N").Substring(0,6));
+    }
+
+    static string RemoveMod(string root, string backups, Func<string,bool> confirm) {
+        string exe = Path.Combine(root,Game);
+        string mods = Path.Combine(root,"mods");
+        string path = Path.Combine(root,Shadow);
+        if (!File.Exists(exe)) throw new IOException("Choose the folder containing " + Game);
+        CheckPath(exe,false);
+        CheckPath(mods,true);
+        CheckPath(path,false);
+        if (!File.Exists(path)) return "Dynamic Shadows is not installed in\n" + root;
+        byte[] original = File.ReadAllBytes(path);
+        string backup = Path.Combine(BackupFolder(backups),Shadow);
+        if (!confirm("Remove this file?\n" + path +
+            "\n\nSetup will keep WINHTTP.dll, your settings and all other mods.\n\nBackup copy\n" + backup)) return null;
+
+        CheckPath(mods,true);
+        CheckPath(path,false);
+        if (!File.ReadAllBytes(path).SequenceEqual(original))
+            throw new IOException("The mod changed during setup. Check the selected folder and try again.");
+        Directory.CreateDirectory(Path.GetDirectoryName(backup));
+        using (var output = new FileStream(backup,FileMode.CreateNew,FileAccess.Write))
+            output.Write(original,0,original.Length);
+        if (!File.ReadAllBytes(backup).SequenceEqual(original)) throw new IOException("Backup verification failed.");
+        CheckPath(mods,true);
+        CheckPath(path,false);
+        if (!File.ReadAllBytes(path).SequenceEqual(original))
+            throw new IOException("The mod changed during backup. The file was left in place.");
+        File.Delete(path);
+        if (File.Exists(path)) throw new IOException("Could not remove " + path);
+        return "Dynamic Shadows was removed. You can reinstall it with Install.\n\nBackup copy\n" + backup;
     }
 
     static string Install(string root, string backups, Func<string,bool> confirm) {
@@ -48,8 +166,11 @@ static partial class Setup {
             }
             changes.Add(name);
         }
-        if (changes.Count == 0) return "Dynamic Shadows and its loader are already installed and up to date.";
-        string backup = Path.Combine(backups,DateTime.Now.ToString("yyyyMMdd-HHmmss-fff") + "-" + Guid.NewGuid().ToString("N").Substring(0,6));
+        if (changes.Count == 0) {
+            VerifyInstalled(root);
+            return "Both files are up to date in\n" + root + "\n\nStart Minecraft, then select Check load in setup.";
+        }
+        string backup = BackupFolder(backups);
         string info = "Install into " + root + "?\n\n" +
             String.Join("\n",changes.Select(n => (originals.ContainsKey(n) ? "Replace   " : "Add   ") + n));
         if (changes.Contains(Loader)) info += "\n\nThe supplied unsigned WINHTTP.dll loads DLLs in mods when Minecraft starts. Continue only if you trust the loader and installed mods.";
@@ -79,6 +200,7 @@ static partial class Setup {
                     completed.Push(name);
                 } finally { if (File.Exists(temp)) File.Delete(temp); }
             }
+            VerifyInstalled(root);
         } catch (Exception ex) {
             string error = ex.Message;
             foreach (string name in completed) {
@@ -92,7 +214,7 @@ static partial class Setup {
             if (newFolder && Directory.Exists(mods) && !Directory.EnumerateFileSystemEntries(mods).Any()) Directory.Delete(mods);
             throw new IOException(error + (originals.Count > 0 ? "\nBackup folder\n" + backup : ""));
         }
-        return "Installation complete. Start Minecraft in Direct3D 11 mode and press F8 in a world." +
+        return "Both files verified in\n" + root + "\n\nStart Minecraft. At the main menu, select Check load in setup. Press F8 in a world to open the panel." +
             (originals.Count > 0 ? "\n\nBackup folder\n" + backup : "");
     }
 
@@ -224,9 +346,9 @@ static partial class Setup {
     }
 
     static Form CreateWindow() {
-        var form = new Window("Setup  /  2.11.0",324);
-        form.Caption("Installation",17,63,130,23,14,true);
-        form.Caption("Windows x64   /   Direct3D 11",210,63,261,23,13,false,true,true);
+        var form = new Window("Setup  /  2.12.0 preview",324);
+        var status = form.Caption("Select folder",17,63,185,23,14,true);
+        form.Caption("Windows x64   /   D3D11 + D3D12",210,63,261,23,13,false,true,true);
         form.Paint += delegate(object sender, PaintEventArgs e) {
             using (var p = new Pen(Line)) e.Graphics.DrawLine(p,18,92,467,92);
             e.Graphics.FillRectangle(Brushes.White,18,91,78,2);
@@ -244,8 +366,18 @@ static partial class Setup {
         var cancel = form.Action("Cancel",18,274,86);
         cancel.DialogResult = DialogResult.Cancel;
         cancel.Click += delegate { form.Close(); };
-        var status = form.Caption("Select a game folder",112,274,225,36,13,false,true);
-        status.TextAlign = ContentAlignment.MiddleCenter;
+        var remove = form.Action("Remove mod",112,274,110);
+        var check = form.Action("Check load",230,274,112);
+        check.Click += delegate {
+            var games=Process.GetProcessesByName("Minecraft.Windows");
+            try {
+                string message=games.Length==0 ? "Start Minecraft and wait for the main menu, then select Check load again." :
+                    games.Length>1 ? "Leave only one Minecraft window open and try again." : CheckRunningGame(games[0]);
+                Prompt(form,"Load check",message,"OK",false);
+            } catch (Exception e) { Prompt(form,"Load check",e.Message,"OK",false); }
+            finally { foreach(var game in games) game.Dispose(); }
+        };
+        remove.Enabled = false;
         var go = form.Action("Install",350,274,118,true);
         go.Enabled = false;
         var folders = new List<string>();
@@ -255,18 +387,24 @@ static partial class Setup {
             if (!folders.Contains(folder)) folders.Add(folder);
             path.Text = folder;
             hint.SetToolTip(path,folder);
-            status.Text = "Close Minecraft first";
+            remove.Enabled = File.Exists(Path.Combine(folder,Shadow));
+            status.Text = remove.Enabled ? "Mod installed" : "Ready to install";
             go.Enabled = true;
         };
+        string registered = RegisteredFolder();
+        if (registered != null) folders.Add(registered);
         foreach (var drive in DriveInfo.GetDrives()) {
             if (drive.DriveType != DriveType.Fixed) continue;
             string folder = Path.Combine(drive.Name,@"XboxGames\Minecraft for Windows\Content");
-            if (File.Exists(Path.Combine(folder,Game))) folders.Add(folder);
+            if (File.Exists(Path.Combine(folder,Game))) {
+                folder=GameFolder(folder);
+                if (!folders.Contains(folder,StringComparer.OrdinalIgnoreCase)) folders.Add(folder);
+            }
         }
-        if (folders.Count > 0) select(folders[0]);
+        if (registered != null || folders.Count == 1) select(folders[0]);
         browse.Click += delegate {
             using (var pick = new OpenFileDialog { Title = "Select " + Game, Filter = "Minecraft|" + Game, FileName = Game }) {
-                if (pick.ShowDialog(form) == DialogResult.OK) select(Path.GetDirectoryName(pick.FileName));
+                if (pick.ShowDialog(form) == DialogResult.OK) select(GameFolder(Path.GetDirectoryName(pick.FileName)));
             }
         };
         path.Click += delegate {
@@ -276,14 +414,30 @@ static partial class Setup {
             menu.Closed += delegate { menu.Dispose(); };
             menu.Show(path,0,path.Height);
         };
+        string backups = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"DynamicShadows\Backups");
+        remove.Click += delegate {
+            try {
+                var games = Process.GetProcessesByName("Minecraft.Windows");
+                foreach (var game in games) game.Dispose();
+                if (games.Length != 0) throw new IOException("Close Minecraft before removing Dynamic Shadows.");
+                string result = RemoveMod(path.Text,backups,
+                    msg => Prompt(form,"Remove Dynamic Shadows",msg,"Remove mod",true));
+                if (result == null) return;
+                select(path.Text);
+                Prompt(form,"Mod removal",result,"OK",false);
+            } catch (Exception e) { Prompt(form,"Removal stopped",e.Message,"OK",false); }
+        };
         go.Click += delegate {
             try {
                 if (Process.GetProcessesByName("Minecraft.Windows").Length != 0) throw new IOException("Close Minecraft before installing.");
+                if (registered!=null && !String.Equals(path.Text,registered,StringComparison.OrdinalIgnoreCase) &&
+                    !Prompt(form,"Different game folder","Windows starts Minecraft from\n"+registered+
+                        "\n\nYou selected\n"+path.Text+"\n\nInstall into the selected folder anyway?","Continue",true)) return;
                 string version = FileVersionInfo.GetVersionInfo(Path.Combine(path.Text,Game)).FileVersion;
-                if (version != "1.26.71.1" && !Prompt(form,"Check game version","This build targets Minecraft 1.26.71.1. Detected version " + (version ?? "unknown") + ". Continue?","Continue",true)) return;
-                string result = Install(path.Text,Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"DynamicShadows\Backups"),
+                if (!SupportsGameVersion(version) && !Prompt(form,"Check game version","This build targets Minecraft " + MinimumGameVersion + " or later. Detected version " + (version ?? "unknown") + ". Continue?","Continue",true)) return;
+                string result = Install(path.Text,backups,
                     msg => Prompt(form,"Review changes",msg,"Install",true));
-                if (result != null) { Prompt(form,"Setup complete",result,"Done",false); form.Close(); }
+                if (result != null) { remove.Enabled=true; status.Text="Files verified"; Prompt(form,"Files verified",result,"OK",false); }
             } catch (Exception e) { Prompt(form,"Installation stopped",e.Message,"OK",false); }
         };
         return form;

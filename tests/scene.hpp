@@ -1,6 +1,6 @@
 // Exercise the production depth path without TEXCOORD3, fog or lightmap
 // outputs. A pack-specific pixel discard must also cut a hole in the map.
-int testDepthPort(Renderer& r){
+int testDepthPort(Renderer& r,bool bench=false,const char* output=nullptr){
     auto c=r.c.Get();
     auto d=r.d.Get();
     CHECK(r.sceneReady);
@@ -16,12 +16,15 @@ int testDepthPort(Renderer& r){
         return o;
     }
     float4 paint(V i):SV_Target{
+        #ifndef BENCHMARK
         if(i.local.x>-2 && i.local.y>0)discard;
+        #endif
         return float4(1,.8,.6,.4);
     })";
     Ref<ID3DBlob> vert,frag;
     CHECK(SUCCEEDED(D3DCompile(hlsl,strlen(hlsl),nullptr,nullptr,nullptr,"main","vs_5_0",0,0,&vert,nullptr)));
-    CHECK(SUCCEEDED(D3DCompile(hlsl,strlen(hlsl),nullptr,nullptr,nullptr,"paint","ps_5_0",0,0,&frag,nullptr)));
+    D3D_SHADER_MACRO defs[]={{"BENCHMARK","1"},{nullptr,nullptr}};
+    CHECK(SUCCEEDED(D3DCompile(hlsl,strlen(hlsl),nullptr,bench?defs:nullptr,nullptr,"paint","ps_5_0",0,0,&frag,nullptr)));
     auto vi=terrain::classify(vert->GetBufferPointer(),vert->GetBufferSize());
     CHECK(vi.cameraMode==2 && vi.layout==-1);
     Ref<VertexShader> vs;
@@ -61,8 +64,9 @@ int testDepthPort(Renderer& r){
     CHECK(SUCCEEDED(d->CreateBuffer(&bd,&init,&clock)));
     for(UINT samples:{1u,4u}){
     TextureTarget color,z;
-    CHECK(color.make(d,128,128,DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM,{},true,samples));
-    CHECK(z.make(d,128,128,DXGI_FORMAT_R24G8_TYPELESS,DXGI_FORMAT_R24_UNORM_X8_TYPELESS,DXGI_FORMAT_D24_UNORM_S8_UINT,false,samples));
+    UINT width=bench?1920:128,height=bench?1080:128;
+    CHECK(color.make(d,width,height,DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM,{},true,samples));
+    CHECK(z.make(d,width,height,DXGI_FORMAT_R24G8_TYPELESS,DXGI_FORMAT_R24_UNORM_X8_TYPELESS,DXGI_FORMAT_D24_UNORM_S8_UINT,false,samples));
     D3D11_TEXTURE2D_DESC desc{};
     color.tex->GetDesc(&desc);
     Ref<Texture2D> resolved;
@@ -72,7 +76,7 @@ int testDepthPort(Renderer& r){
     Ref<Texture2D> read;
     CHECK(SUCCEEDED(d->CreateTexture2D(&desc,nullptr,&read)));
     c->ClearState();
-    D3D11_VIEWPORT viewport{0,0,128,128,0,1};
+    D3D11_VIEWPORT viewport{0,0,float(width),float(height),0,1};
     UINT stride=44,offset=0,first=16,count=16;
     c->IASetVertexBuffers(0,1,vb.GetAddressOf(),&stride,&offset);
     c->IASetInputLayout(input.Get());
@@ -85,11 +89,66 @@ int testDepthPort(Renderer& r){
     c->RSSetState(r.raster.Get());
     c->RSSetViewports(1,&viewport);
     c->OMSetRenderTargets(1,color.rt.GetAddressOf(),z.ds.Get());
+    if(bench){
+        Ref<ID3D11Query> timer,start,resolve,end;
+        D3D11_QUERY_DESC query{D3D11_QUERY_TIMESTAMP_DISJOINT};
+        CHECK(SUCCEEDED(d->CreateQuery(&query,&timer)));
+        query.Query=D3D11_QUERY_TIMESTAMP;
+        CHECK(SUCCEEDED(d->CreateQuery(&query,&start))&&SUCCEEDED(d->CreateQuery(&query,&end)));
+        CHECK(SUCCEEDED(d->CreateQuery(&query,&resolve)));
+        std::vector<double> times,terrain;
+        for(int frame=0;frame<121;frame++){
+            c->ClearDepthStencilView(z.ds.Get(),1,1,0);
+            c->Begin(timer.Get());c->End(start.Get());
+            r.nativeDraw(SolidPS,[&]{c->Draw(6,0);},false,-1,true,0,&vi);
+            r.nativeDraw(SolidPS,[&]{c->Draw(6,6);},false,-1,true,0,&vi);
+            CHECK(r.scenePending);
+            c->End(resolve.Get());
+            r.finishTerrain();
+            c->End(end.Get());c->End(timer.Get());
+            r.present();
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT info{};
+            UINT64 a=0,b=0,middle=0;
+            auto waitFor=[&](ID3D11Query* q,auto& data){
+                for(int attempt=0;attempt<5000;attempt++){
+                    HRESULT hr=c->GetData(q,&data,sizeof data,0);
+                    if(hr!=S_FALSE)return hr==S_OK;
+                    Sleep(1);
+                }
+                return false;
+            };
+            CHECK(waitFor(timer.Get(),info)&&waitFor(start.Get(),a)&&waitFor(resolve.Get(),middle)&&waitFor(end.Get(),b));
+            if(!info.Disjoint&&frame>=20){
+                times.push_back(1e6*double(b-middle)/info.Frequency);
+                terrain.push_back(1e6*double(b-a)/info.Frequency);
+            }
+        }
+        CHECK(times.size()>90);
+        std::sort(times.begin(),times.end());
+        std::sort(terrain.begin(),terrain.end());
+        printf("DX11 terrain including resolve median %.2f us\n",terrain[terrain.size()/2]);
+        printf("DX11 1080p resolve median %.2f us p90 %.2f us\n",times[times.size()/2],times[times.size()*9/10]);
+        c->CopyResource(read.Get(),color.tex.Get());
+        D3D11_MAPPED_SUBRESOURCE image{};
+        CHECK(SUCCEEDED(c->Map(read.Get(),0,D3D11_MAP_READ,0,&image)));
+        auto row=static_cast<const BYTE*>(image.pData)+540*image.RowPitch;
+        int left=row[480*4],right=row[1440*4];
+        if(output){
+            std::ofstream file(output,std::ios::binary);
+            for(UINT y=0;y<height;y++)
+                CHECK(file.write(static_cast<const char*>(image.pData)+y*image.RowPitch,width*4));
+        }
+        c->Unmap(read.Get(),0);
+        printf("DX11 shadow check %d %d\n",left,right);
+        CHECK(std::min(left,right)<150&&std::max(left,right)==255);
+        return 0;
+    }
     c->ClearDepthStencilView(z.ds.Get(),1,1,0);
     auto previous=resolves.load();
     r.nativeDraw(SolidPS,[&]{c->Draw(12,0);},false,-1,true,0,&vi);
-    CHECK(r.scenePending);
+    CHECK(r.scenePending&&r.directDepth&&!r.depthSource);
     r.finishTerrain();
+    CHECK(!r.directDepth);
     r.present();
     CHECK(resolves.load()==previous+1);
     Ref<Buffer> restored;
@@ -108,14 +167,61 @@ int testDepthPort(Renderer& r){
     c->Unmap(read.Get(),0);
     printf("Depth replay shadow %d discarded %d alpha %d\n",shadow,hole,alpha);
     CHECK(shadow<120 && hole==255 && alpha==102);
-    // Only the receiving ground is submitted for the next eight frames.
-    // Keep the blocker without filling the pixel shader's hole.
-    for(int missing=0;missing<8;++missing){
+    // Compare the optimized filter with the full history path. A tile
+    // marked as retained forces every tap to be evaluated.
+    auto bounds=r.tileBounds[r.write];
+    CHECK(bounds&&r.tileWrites[r.write]);
+    Ref<ID3D11Resource> tileResource;
+    bounds->GetResource(&tileResource);
+    Ref<Texture2D> tileTexture;
+    CHECK(SUCCEEDED(tileResource.As(&tileTexture)));
+    D3D11_TEXTURE2D_DESC tileDesc{};
+    tileTexture->GetDesc(&tileDesc);
+    Ref<Texture2D> forced;
+    Ref<ShaderView> forcedView;
+    Ref<ID3D11UnorderedAccessView> forcedWrite;
+    CHECK(SUCCEEDED(d->CreateTexture2D(&tileDesc,nullptr,&forced)));
+    CHECK(SUCCEEDED(d->CreateShaderResourceView(forced.Get(),nullptr,&forcedView)));
+    CHECK(SUCCEEDED(d->CreateUnorderedAccessView(forced.Get(),nullptr,&forcedWrite)));
+    const UINT retained[4]={UINT_MAX,UINT_MAX,UINT_MAX,UINT_MAX};
+    c->ClearUnorderedAccessViewUint(forcedWrite.Get(),retained);
+    std::vector<BYTE> reference(width*height*4);
+    CHECK(SUCCEEDED(c->Map(read.Get(),0,D3D11_MAP_READ,0,&pixels)));
+    for(UINT y=0;y<height;y++)memcpy(reference.data()+y*width*4,pixel(0,y),width*4);
+    c->Unmap(read.Get(),0);
+    const int slot=r.write;
+    r.tileBounds[slot]=forcedView;
     c->VSSetConstantBuffers(0,1,clock.GetAddressOf());
     r.captureClock();
     c->VSSetConstantBuffers1(0,1,cb.GetAddressOf(),&first,&count);
     c->ClearDepthStencilView(z.ds.Get(),1,1,0);
+    r.nativeDraw(SolidPS,[&]{c->Draw(12,0);},false,-1,true,0,&vi);
+    r.present();
+    r.tileBounds[slot]=bounds;
+    if(samples>1)c->ResolveSubresource(resolved.Get(),0,color.tex.Get(),0,desc.Format);
+    c->CopyResource(read.Get(),samples>1?resolved.Get():color.tex.Get());
+    CHECK(SUCCEEDED(c->Map(read.Get(),0,D3D11_MAP_READ,0,&pixels)));
+    for(UINT y=0;y<height;y++)CHECK(!memcmp(reference.data()+y*width*4,pixel(0,y),width*4));
+    c->Unmap(read.Get(),0);
+    // Only the receiving ground is submitted for the next eight frames.
+    // Keep the blocker without filling the pixel shader's hole.
+    D3D11_TEXTURE2D_DESC depthDesc{};
+    z.tex->GetDesc(&depthDesc);
+    depthDesc.BindFlags=D3D11_BIND_DEPTH_STENCIL;
+    D3D11_DEPTH_STENCIL_VIEW_DESC depthView{};
+    z.ds->GetDesc(&depthView);
+    Ref<Texture2D> copyOnly;
+    Ref<DepthView> copyDS;
+    CHECK(SUCCEEDED(d->CreateTexture2D(&depthDesc,nullptr,&copyOnly)));
+    CHECK(SUCCEEDED(d->CreateDepthStencilView(copyOnly.Get(),&depthView,&copyDS)));
+    c->OMSetRenderTargets(1,color.rt.GetAddressOf(),copyDS.Get());
+    for(int missing=0;missing<8;++missing){
+    c->VSSetConstantBuffers(0,1,clock.GetAddressOf());
+    r.captureClock();
+    c->VSSetConstantBuffers1(0,1,cb.GetAddressOf(),&first,&count);
+    c->ClearDepthStencilView(copyDS.Get(),1,1,0);
     r.nativeDraw(SolidPS,[&]{c->Draw(6,0);},false,-1,true,0,&vi);
+    CHECK(!r.directDepth&&r.depthSource==copyOnly);
     r.present();
     if(samples>1)c->ResolveSubresource(resolved.Get(),0,color.tex.Get(),0,desc.Format);
     c->CopyResource(read.Get(),samples>1?resolved.Get():color.tex.Get());

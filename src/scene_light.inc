@@ -2,7 +2,7 @@
 // basis vectors consecutively, including translation in the fourth slot.
 static constexpr const char* sceneLightCode=R"(
 cbuffer SceneCamera:register(b5){float4 camera[64];}
-cbuffer SceneConfig:register(b6){uint splitView,jitterIndex,reversedDepth,unused;}
+cbuffer SceneConfig:register(b6){uint splitView,jitterIndex,reversedDepth,hasExposure;}
 RWStructuredBuffer<float4> matrices:register(u1);
 cbuffer SceneInverse:register(b7){float4 inverseRows[4];}
 #ifdef MULTISAMPLE
@@ -40,19 +40,19 @@ void makeMatrices(){
  matrices[4]=float4(1,0,0,0);matrices[5]=float4(0,1,0,0);
  matrices[6]=float4(0,0,1,0);matrices[7]=float4(0,0,0,1);
 }
-float3 scenePoint(int2 p,float depth,float2 extent){
- float4 clip=float4((p+.5)/extent*float2(2,-2)+float2(-1,1),depth,1);
- float4 h=float4(dot(clip,inverseRows[0]),dot(clip,inverseRows[1]),
-                 dot(clip,inverseRows[2]),dot(clip,inverseRows[3]));
- return h.xyz/(abs(h.w)>1e-9?h.w:1e-9);
-}
-float3 tangentAt(int2 p,int2 stepDir,float3 center,float2 extent){
- int2 a=clamp(p-stepDir,0,int2(extent)-1),b=clamp(p+stepDir,0,int2(extent)-1);
- float3 u=center-scenePoint(a,READ_SCENE(sceneDepth,a),extent);
- float3 v=scenePoint(b,READ_SCENE(sceneDepth,b),extent)-center;
- if(all(a==p))return v;
- if(all(b==p))return u;
- return dot(u,u)<dot(v,v)?u:v;
+// A one-pixel step changes only one screen coordinate and depth. Apply
+// those two inverse-camera columns to the homogeneous center, preserving
+// the comparison of neighbor distances in world space at discontinuities.
+float3 tangentAt(int2 p,int2 stepDir,int2 extent,float a,float b,float centerW,float4 stepH,float4 depthH){
+ float3 u=stepH.xyz+a*depthH.xyz;
+ float3 v=stepH.xyz+b*depthH.xyz;
+ float wa=centerW-(stepH.w+a*depthH.w);
+ float wb=centerW+(stepH.w+b*depthH.w);
+ bool prev=dot(u,u)*wb*wb<dot(v,v)*wa*wa;
+ if(any(p-stepDir<0))prev=false;
+ if(any(p+stepDir>=extent))prev=true;
+ float w=prev?wa:wb;
+ return (prev?u:v)/(abs(w)>1e-9?w:1e-9);
 }
 float4 shadeScene(float4 pos:SV_Position):SV_Target{
  int2 p=int2(pos.xy);
@@ -64,13 +64,36 @@ float4 shadeScene(float4 pos:SV_Position):SV_Target{
  uint w,h;sceneDepth.GetDimensions(w,h);
  #endif
  float2 extent=float2(w,h);
- float3 world=scenePoint(p,depth,extent);
+ float2 stepNdc=float2(2,-2)/extent;
+ float4 clipPos=float4((p+.5)/extent*float2(2,-2)+float2(-1,1),depth,1);
+ float4 hPos=float4(dot(clipPos,inverseRows[0]),dot(clipPos,inverseRows[1]),
+                    dot(clipPos,inverseRows[2]),dot(clipPos,inverseRows[3]));
+ hPos.w=abs(hPos.w)>1e-9?hPos.w:1e-9;
+ float3 world=hPos.xyz/hPos.w;
  float3 L=direction.xyz;
  float3 q=project(world,L);q.xy+=phase.xy;
- float2 mask=READ_SCENE(sceneExposure,p);
+ float2 mask=float2(1,0);
+ [branch]if(hasExposure)mask=READ_SCENE(sceneExposure,p);
  float weight=direction.w*mask.x*(1-smoothstep(ds_fade_start,.99,max(abs(q.x),abs(q.y))));
  if(!all(isfinite(world)) || weight<.001 || q.z<=0 || q.z>=1)discard;
- float3 n=cross(tangentAt(p,int2(1,0),world,extent),tangentAt(p,int2(0,1),world,extent));
+ float4 dx=float4(inverseRows[0].x,inverseRows[1].x,inverseRows[2].x,inverseRows[3].x)*stepNdc.x;
+ float4 dy=float4(inverseRows[0].y,inverseRows[1].y,inverseRows[2].y,inverseRows[3].y)*stepNdc.y;
+ float4 dz=float4(inverseRows[0].z,inverseRows[1].z,inverseRows[2].z,inverseRows[3].z);
+ // (H + delta).xyz / (H.w + delta.w) - world simplifies to
+ // (delta.xyz - world * delta.w) / (H.w + delta.w).
+ dx.xyz-=world*dx.w;dy.xyz-=world*dy.w;dz.xyz-=world*dz.w;
+ float2 a=depth-float2(READ_SCENE(sceneDepth,p-int2(1,0)),READ_SCENE(sceneDepth,p-int2(0,1)));
+ float2 b=float2(READ_SCENE(sceneDepth,p+int2(1,0)),READ_SCENE(sceneDepth,p+int2(0,1)))-depth;
+ float3 n;
+ // On a continuous plane both differences give the same tangent
+ // direction. Keep the full distance comparison at every discontinuity.
+ [branch]if(all(a==b)&&all(p>0)&&all(p+1<int2(w,h))&&
+            all(abs(float2(dx.w,dy.w)+a*dz.w)<abs(hPos.w))){
+  n=cross(dx.xyz+a.x*dz.xyz,dy.xyz+a.y*dz.xyz)/(hPos.w*hPos.w);
+ }else{
+  n=cross(tangentAt(p,int2(1,0),int2(w,h),a.x,b.x,hPos.w,dx,dz),
+          tangentAt(p,int2(0,1),int2(w,h),a.y,b.y,hPos.w,dy,dz));
+ }
  if(dot(n,n)<1e-20)discard;
  n=normalize(n);
  if(dot(n,world)>0)n=-n;

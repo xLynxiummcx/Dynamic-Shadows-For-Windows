@@ -334,6 +334,8 @@ Texture2D<float4> atlas:register(t1);SamplerState texSampler:register(s1);
 void cut(Cast i){clip(atlas.SampleLevel(texSampler,i.uv,0).a-.5);}
 Texture2D<float> depthMap:register(t9);
 Texture2D<uint> blockerCache:register(t10);
+Texture2D<uint> tileBounds:register(t11);
+RWTexture2D<uint> markTiles:register(u2);
 float tap(int2 p,float d,float2 groundRange){
  float clearance=(d-depthMap.Load(int3(p,0)))*384;
  return 1-smoothstep(groundRange.x,groundRange.y,clearance);
@@ -390,26 +392,74 @@ float3 transmission(float3 q,float3 n,float3 L,bool cutout,float history){
  float radius=clamp(.65+ds_shadow_softness,.9,2.5);
  const int span=ds_shadow_softness>.85?2:1;
  int2 local=cell-cacheOffset;
- if(any(local<span) || any(local>=cacheSide-span))history=0;
- float total=0, sum=0;
- [unroll] for(int y=-span;y<=span;y++) [unroll] for(int x=-span;x<=span;x++){
-  float2 offset=float2(x,y)-f;
-  float2 w=saturate(1-abs(offset)/radius);
-  w*=w*(3-2*w);
-  float weight=w.x*w.y;
-  float d=q.z+dot(gradient,offset)/384;
-  float visible=tap(cell+int2(x,y),d,groundRange);
-  // Merge stale blockers before filtering. The same receiver plane and
-  // weights then apply when only part of a caster is submitted.
-  [branch]if(history>0){
-   uint packed=blockerCache.Load(int3(local+int2(x,y),0));
-   uint age=packed>>24;
-   float height=(d-(packed&0xffffff)/16777215.0)*384*L.y;
-   float held=age?history*smoothstep(.06,.14,height)*(1-smoothstep(12,21,(float)age)):0;
-   visible=min(visible,1-held);
+ bool inside=all(local>=span)&&all(local<cacheSide-span);
+ if(!inside)history=0;
+ // The footprint is narrower than one tile, so its four corners
+ // identify every tile touched by the filter.
+ [branch]if(inside){
+  int2 lo=(local-span)>>3,hi=(local+span)>>3;
+  uint bound=max(max(tileBounds.Load(int3(lo,0)),tileBounds.Load(int3(hi,0))),
+                 max(tileBounds.Load(int3(lo.x,hi.y,0)),tileBounds.Load(int3(hi.x,lo.y,0))));
+  // Mesh replay leaves both cache views unbound (zero).
+  // UINT_MAX indicates a tile containing retained geometry.
+  if(bound==0)history=0;
+  [branch]if(bound!=0 && bound!=0xffffffffu){
+   history=0;
+   // On horizontal faces the receiver-plane test is exactly a height
+   // difference. Keep a conservative margin for floating-point rounding.
+   if(n.y==1 && n.x==0 && n.z==0 && L.y>=.2){
+    float h=dot(q.xy,normalXY)*ds_shadow_distance+(.5-q.z)*384*L.y;
+    if(asfloat(bound)+.001 < 1024+h+groundRange.x*L.y)return 1;
+   }
   }
-  total+=weight*visible;
-  sum+=weight;
+ }
+ // Each coordinate occurs in every row or column of the footprint.
+ float2 weights[5],offsets[5];
+ [unroll] for(int j=0;j<=2*span;j++){
+  float2 offset=(j-span)-f;
+  float2 w=saturate(1-abs(offset)/radius);
+  weights[j]=w*(w*(3-2*w));
+  offsets[j]=offset;
+ }
+ [branch]if(history<=0){
+  float lit=0,norm=0;
+  [unroll] for(int v=0;v<=2*span;v++) [unroll] for(int u=0;u<=2*span;u++){
+   float2 offset=float2(offsets[u].x,offsets[v].y);
+   float d=q.z+dot(gradient,offset)/384;
+   float w=weights[u].x*weights[v].y;
+   lit+=w*tap(cell+int2(u,v)-span,d,groundRange);
+   norm+=w;
+  }
+  return lit/norm;
+ }
+ float total=0, sum=0;
+ [unroll] for(int y=0;y<=2*span;y++){
+  // Fresh texels have age zero. Skip all history blending for a fresh
+  // row while keeping the per-tap merge for partially missing casters.
+  uint row[5],ages=0;
+  [unroll] for(int k=0;k<=2*span;k++){
+   row[k]=blockerCache.Load(int3(local+int2(k,y)-span,0));
+   ages|=row[k];
+  }
+  float visible[5],depth[5];
+  [unroll] for(int x=0;x<=2*span;x++){
+   float2 offset=float2(offsets[x].x,offsets[y].y);
+   depth[x]=q.z+dot(gradient,offset)/384;
+   visible[x]=tap(cell+int2(x,y)-span,depth[x],groundRange);
+  }
+  [branch]if(ages>>24){
+   [unroll] for(int t=0;t<=2*span;t++){
+    uint packed=row[t],age=packed>>24;
+    float height=(depth[t]-(packed&0xffffff)/16777215.0)*384*L.y;
+    float held=age?history*smoothstep(.06,.14,height)*(1-smoothstep(12,21,(float)age)):0;
+    visible[t]=min(visible[t],1-held);
+   }
+  }
+  [unroll] for(int i=0;i<=2*span;i++){
+   float weight=weights[i].x*weights[y].y;
+   total+=weight*visible[i];
+   sum+=weight;
+  }
  }
  return total/sum;
 }
@@ -454,28 +504,57 @@ float4 receive(Terrain i):SV_Target{
 )" R"(
 // The central cache uses 24 bits of light-space depth and 8 bits of age.
 // A cleared map means no observation. Only real caster draws reset age.
-uint retainBlocker(float4 pos:SV_Position):SV_Target{
- int2 cell=int2(pos.xy)+cacheOffset;
- float fresh=depthMap.Load(int3(cell,0));
+uint cachedDepth(int2 cell,float fresh){
  uint raw=fresh<1 ? (uint)round(fresh*16777215) : 0;
  float3 change=direction.xyz-previousDirection.xyz;
  if(cameraDelta.w<.5 || dot(cameraDelta.xyz,cameraDelta.xyz)>4 ||
     dot(change,change)>.000004 || previousDirection.w<.01)return raw;
  // The projection snaps to whole texels as the camera moves. Undo this
  // frame's translation before looking up the old blocker, including jumps.
- float2 xy=((cell+.5)/MAP_SIZE-.5)*float2(2,-2)-phase.xy;
- float3 L=direction.xyz,right=shadowRight(L);
- float3 plane=(xy.x*right+xy.y*cross(L,right))*ds_shadow_distance;
- float3 q=project(plane+cameraDelta.xyz,previousDirection.xyz);
- int2 old=int2(floor(((q.xy+phase.zw)*float2(.5,-.5)+.5)*MAP_SIZE))-cacheOffset;
+ float3 L=direction.xyz;
+ int2 old;
+ float projectedDepth;
+ [branch]if(all(change==0)){
+  // With the same light basis every texel moves by the same snapped offset.
+  float3 shift=project(cameraDelta.xyz,L);
+  old=cell-cacheOffset+int2(floor((shift.xy+phase.zw-phase.xy)*float2(.5,-.5)*MAP_SIZE+.5));
+  projectedDepth=shift.z;
+ }else{
+  float2 xy=((cell+.5)/MAP_SIZE-.5)*float2(2,-2)-phase.xy;
+  float3 right=shadowRight(L);
+  float3 plane=(xy.x*right+xy.y*cross(L,right))*ds_shadow_distance;
+  float3 q=project(plane+cameraDelta.xyz,previousDirection.xyz);
+  old=int2(floor(((q.xy+phase.zw)*float2(.5,-.5)+.5)*MAP_SIZE))-cacheOffset;
+  projectedDepth=q.z;
+ }
  if(any(old<0) || any(old>=cacheSide))return raw;
  uint sampleData=blockerCache.Load(int3(old,0));
  uint age=sampleData>>24;
  if(!sampleData || age>=20)return raw;
  float depth=(sampleData&0xffffff)/16777215.0;
- float newDepth=.5+(depth-q.z)/dot(L,previousDirection.xyz);
+ float newDepth=.5+(depth-projectedDepth)/dot(L,previousDirection.xyz);
  if(newDepth<=0 || newDepth>=1 || fresh-newDepth<.08/384)return raw;
  return ((age+1)<<24) | (uint)round(newDepth*16777215);
+}
+RWTexture2D<uint> nextCache:register(u3);
+groupshared uint highest;
+[numthreads(8,8,1)]
+void retainBlocker(uint3 id:SV_DispatchThreadID,uint3 tile:SV_GroupID,uint lane:SV_GroupIndex){
+ if(lane==0)highest=0;
+ GroupMemoryBarrierWithGroupSync();
+ int2 cell=int2(id.xy)+cacheOffset;
+ float fresh=depthMap.Load(int3(cell,0));
+ uint packed=cachedDepth(cell,fresh);
+ nextCache[id.xy]=packed;
+ // Adding 1024 makes projected heights positive, so unsigned comparison
+ // preserves their order. Height is bounded by 2*shadow distance + 192.
+ float3 axis=shadowRight(direction.xyz);
+ float2 texelXY=((cell+.5)/MAP_SIZE-.5)*float2(2,-2);
+ float h=dot(texelXY,float2(axis.y,cross(direction.xyz,axis).y))*ds_shadow_distance+
+         (.5-fresh)*384*direction.y;
+ InterlockedMax(highest,(packed>>24)?0xffffffffu:asuint(1024+h));
+ GroupMemoryBarrierWithGroupSync();
+ if(lane==0)markTiles[tile.xy]=highest;
 }
 // Record the visible surface once. Keep XYZ at full precision. The last
 // word holds three signed normal components, exposure and a cutout flag.

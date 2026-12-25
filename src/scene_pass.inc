@@ -1,11 +1,14 @@
-// The scene pass owns copies only. Never overwrite game constants or
-// sample a depth attachment while it is still bound for writing.
+// Read game depth only after switching to the isolated resolve context.
+// Keep a copy path for attachments that cannot be read by a shader.
 Ref<Buffer> lightMatrices, inverseCamera, replayConstants, cameraConfig;
 Ref<ID3D11UnorderedAccessView> matrixOutput;
 Ref<ID3D11ComputeShader> makeMatrices;
 Ref<PixelShader> composite,compositeMS;
 TextureTarget depthSnapshot, exposure;
 Ref<Texture2D> depthSource;
+Ref<ShaderView> directDepth;
+UINT replayPrefix=0;
+UINT cameraFlags[4]{};
 bool sceneReady=false,scenePending=false,sceneDone=false;
 bool mixedLayouts=false, sawMatched=false, sawUnmatched=false;
 UINT sceneFrames=0;
@@ -78,15 +81,20 @@ bool sceneAttachments(RenderTarget* target,DepthView* ds,const D3D11_VIEWPORT& v
     if(ms?rt.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2DMS:
        (rt.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D || rt.Texture2D.MipSlice))return false;
     auto samples=desc.SampleDesc;
-    if(!depthSnapshot.make(d.Get(),desc.Width,desc.Height,format,read,{},false,samples.Count,samples.Quality) ||
+    Ref<ShaderView> view;
+    if(desc.Format==format && (desc.BindFlags&D3D11_BIND_SHADER_RESOURCE)){
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{read,ms?D3D11_SRV_DIMENSION_TEXTURE2DMS:D3D11_SRV_DIMENSION_TEXTURE2D};
+        if(!ms)sd.Texture2D.MipLevels=1;
+        d->CreateShaderResourceView(tex.Get(),&sd,&view);
+    }
+    if((!view&&!depthSnapshot.make(d.Get(),desc.Width,desc.Height,format,read,{},false,samples.Count,samples.Quality)) ||
        !exposure.make(d.Get(),desc.Width,desc.Height,DXGI_FORMAT_R8G8_UNORM,DXGI_FORMAT_R8G8_UNORM,{},true,samples.Count,samples.Quality)){
         depthSnapshot={};exposure={};return false;
     }
-    depthSource=tex;
+    directDepth=std::move(view);
+    if(!directDepth)depthSource=tex;
     surfaceTarget=target;
     surfaceDepth=ds;
-    float full[]={1,0,0,0};
-    c->ClearRenderTargetView(exposure.rt.Get(),full);
     return true;
 }
 
@@ -96,7 +104,8 @@ void copyRegisters(Buffer* dest,UINT to,Buffer* src,UINT from,UINT count){
 }
 
 void prepareScene(Buffer* source,UINT start,UINT count,const ShaderInfo& vi,bool reverse){
-    UINT cameraFlags[]={vi.cameraMode==2,vi.jitter,reverse,0};
+    cameraFlags[0]=vi.cameraMode==2;cameraFlags[1]=vi.jitter;
+    cameraFlags[2]=reverse;cameraFlags[3]=0;
     c->UpdateSubresource(cameraConfig.Get(),0,nullptr,cameraFlags,0,0);
     Ref<ID3DDeviceContextState> prior;
     c->SwapDeviceContextState(clean.Get(),&prior);
@@ -109,6 +118,7 @@ void prepareScene(Buffer* source,UINT start,UINT count,const ShaderInfo& vi,bool
     c->ClearState();
     c->SwapDeviceContextState(prior.Get(),nullptr);
     copyRegisters(inverseCamera.Get(),0,lightMatrices.Get(),8,4);
+    replayPrefix=0;
     scenePending=true;
     if(++sceneFrames==1)logmsg("Original material replay and scene depth active");
 }
@@ -118,27 +128,28 @@ void resolveScene(){
     sceneDone=true;
     Ref<ID3DDeviceContextState> prior;
     c->SwapDeviceContextState(clean.Get(),&prior);
-    c->CopyResource(depthSnapshot.tex.Get(),depthSource.Get());
+    if(!directDepth)c->CopyResource(depthSnapshot.tex.Get(),depthSource.Get());
     auto history=retainBlockers();
-    D3D11_VIEWPORT vp{0,0,float(depthSnapshot.w),float(depthSnapshot.h),0,1};
+    D3D11_VIEWPORT vp{0,0,float(exposure.w),float(exposure.h),0,1};
     c->RSSetViewports(1,&vp);
     c->RSSetState(raster.Get());
     c->OMSetRenderTargets(1,surfaceTarget.GetAddressOf(),nullptr);
     c->OMSetBlendState(dim.Get(),nullptr,~0u);
     c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     c->VSSetShader(tri.Get(),nullptr,0);
-    c->PSSetShader(depthSnapshot.samples>1?compositeMS.Get():composite.Get(),nullptr,0);
+    c->PSSetShader(exposure.samples>1?compositeMS.Get():composite.Get(),nullptr,0);
+    if(cameraFlags[3])c->UpdateSubresource(cameraConfig.Get(),0,nullptr,cameraFlags,0,0);
     c->PSSetConstantBuffers(6,1,cameraConfig.GetAddressOf());
     c->PSSetConstantBuffers(7,1,inverseCamera.GetAddressOf());
     c->PSSetConstantBuffers(9,1,frameCB[write].GetAddressOf());
-    ShaderView* shadows[]={maps[write].solid.srv.Get(),history};
-    c->PSSetShaderResources(9,2,shadows);
-    ShaderView* views[]={depthSnapshot.srv.Get(),exposure.srv.Get()};
+    ShaderView* shadows[]={maps[write].solid.srv.Get(),history,history?tileBounds[write].Get():nullptr};
+    c->PSSetShaderResources(9,3,shadows);
+    ShaderView* views[]={directDepth?directDepth.Get():depthSnapshot.srv.Get(),cameraFlags[3]?exposure.srv.Get():nullptr};
     c->PSSetShaderResources(12,2,views);
     c->Draw(3,0);
     c->ClearState();
     c->SwapDeviceContextState(prior.Get(),nullptr);
-    surfaceTarget.Reset();surfaceDepth.Reset();depthSource.Reset();
+    surfaceTarget.Reset();surfaceDepth.Reset();depthSource.Reset();directDepth.Reset();
     ++resolvedGroups;++resolves;
 }
 
@@ -241,7 +252,10 @@ template<class F> bool sceneDraw(const ShaderInfo& vi,bool alpha,F draw,PixelSha
     }
     // Preserve the original material, including its texture sampling,
     // vertex animation and discard logic. Replace only the camera prefix.
-    copyRegisters(replayConstants.Get(),0,lightMatrices.Get(),0,prefix);
+    // All draws in this pass share the light projection. Only the model
+    // and material registers after the camera change between sections.
+    if(replayPrefix!=prefix)copyRegisters(replayConstants.Get(),0,lightMatrices.Get(),0,prefix);
+    replayPrefix=vi.jitter&&vi.jitter<prefix?0:prefix;
     if(slots>prefix)copyRegisters(replayConstants.Get(),prefix,cb.Get(),start+prefix,slots-prefix);
     if(vi.jitter)copyRegisters(replayConstants.Get(),vi.jitter,emptyOrigin.Get(),0,1);
     Ref<ID3D11RasterizerState> rs;
@@ -259,6 +273,13 @@ template<class F> bool sceneDraw(const ShaderInfo& vi,bool alpha,F draw,PixelSha
     c->RSSetViewports(1,&vp);
     c->RSSetState(rs.Get());
     if(auto exposureShader=sceneMask(vi.layout,alpha)){
+        // Some packs supply no exposure varyings. Clear on the first
+        // contributing draw so earlier unmasked sections stay neutral.
+        if(!cameraFlags[3]){
+            float full[]={1,0,0,0};
+            c->ClearRenderTargetView(exposure.rt.Get(),full);
+            cameraFlags[3]=1;
+        }
         c->OMSetRenderTargets(1,exposure.rt.GetAddressOf(),ds.Get());
         c->OMSetDepthStencilState(equalDepth.Get(),0);
         c->PSSetShader(exposureShader,nullptr,0);

@@ -1,6 +1,7 @@
 #include "renderer.hpp"
 #include "panel.hpp"
 #include "profiles.hpp"
+#include "d3d12.inc"
 static const BufferAPI* partner;
 static std::atomic_bool scanReady;
 static bool scanned=false;
@@ -280,6 +281,7 @@ static void updatePanel(Device* device) {
             logmsg("Panel settings applied");
         }
     }
+    if(!device)return; // D3D12 publishes its own status after applying settings.
     if(engine && engine->startup.phase==Progress::failed)panel::source=panel::Status::SetupFailed;
     else panel::source=panel::detect(settings,engine && engine->startup.done()?engine.get():nullptr);
 }
@@ -319,12 +321,25 @@ static void boundary(IDXGISwapChain *s, U flags) {
             busy=false;
         }
         updatePanel(d.Get());
-    } else if (!seen12) {
+    } else {
         Ref<ID3D12Device> dx12;
         if (SUCCEEDED(s->GetDevice(IID_PPV_ARGS(&dx12)))) {
+            if(!seen12)logmsg("Observed D3D12 swap chain");
             seen12 = true;
-            if(!seen11)panel::source=panel::Status::Dx12;
-            logmsg("Observed D3D12 swap chain. DynamicShadows cannot render on that chain.");
+            if(dx12!=ds12::device){if(!seen11)panel::source=panel::Status::Dx12;return;}
+            static ds12::TerrainStatus status;
+            ++ds12::presentNumber;
+            const UINT events=ds12::activity.exchange(0);
+            if(events&ds12::Resolved){
+                selection.terrain=true;
+                selection.seen=ds12::packId.exchange(0);
+            }
+            updatePanel(nullptr);
+            {
+                std::lock_guard configGuard(ds12::configLock);
+                ds12::config=settings;
+            }
+            panel::source=status.update(settings.enabled,events,GetTickCount64());
         }
     }
 }
@@ -362,7 +377,11 @@ static DWORD WINAPI start(void *) {
     try{
         wchar_t exe[32768]{};
         auto length=GetModuleFileNameW(nullptr,exe,32768);
-        if(length && length<32768)profiles::discover(std::filesystem::path(exe).parent_path());
+        if(length && length<32768){
+            auto game=std::filesystem::path(exe).parent_path();
+            profiles::discover(game,ds12::scanMaterial);
+            ds12::scanSky(game);
+        }
     }catch(...){
         profiles::index={};
         logmsg("Profile discovery failed, using automatic detection");
@@ -370,6 +389,7 @@ static DWORD WINAPI start(void *) {
     settings.load();
     preferences=settings;
     panel::committed=settings;
+    logmsg(ds12::start()?"D3D12 shadow callbacks installed":"D3D12 shadow callbacks unavailable");
     bool ok=installCallbacks();
     if(ok){
         if(auto thread=CreateThread(nullptr,0,panel::run,nullptr,0,nullptr))
@@ -386,7 +406,14 @@ extern "C" __declspec(dllexport) void DynamicShadows_Stats(UINT *out) {
         out[3] = resolves;
     }
 }
-BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *) {
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved) {
+    if (reason == DLL_PROCESS_DETACH && reserved) {
+        // At process termination the graphics runtime can already be detached.
+        // Never call the driver from static ComPtr destructors under loader lock.
+        for (auto& entry : ds12::receivers) entry.second.Detach();
+        ds12::shadowRoot.Detach();
+        ds12::device.Detach();
+    }
     if (reason == DLL_PROCESS_ATTACH) {
 
         panel::module=instance;

@@ -9,7 +9,7 @@ if ((Get-FileHash -LiteralPath $Loader).Hash -ne 'CA9F32023085608046DA0105F071DE
 $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 $resources = @("/resource:$Loader,WINHTTP.dll", "/resource:$Bin\DynamicShadows.dll,DynamicShadows.dll")
 New-Item -ItemType Directory -Force release,out | Out-Null
-$exe = 'release\DynamicShadows-2.11.0-Setup.exe'
+$exe = 'release\DynamicShadows-2.12.0-preview-Setup.exe'
 & $csc /nologo /target:winexe /platform:x64 /optimize+ "/out:$exe" @resources "$PSScriptRoot\Setup.cs"
 if ($LASTEXITCODE) {throw 'Installer build failed'}
 & $csc /nologo /platform:x64 /out:out\InstallerTest.exe "$PSScriptRoot\Test.cs"

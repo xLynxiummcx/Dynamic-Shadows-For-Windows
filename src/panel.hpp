@@ -9,7 +9,7 @@ inline std::mutex gate;
 inline std::atomic_bool packActive{};
 inline Settings committed, pending;
 inline std::atomic<int> state{0}; // 1 queued, 2 applied, -1 save failure, -2 GPU failure
-enum class Status { Waiting, Sky, Clock, Fixed, Off, NoSky, SetupFailed, Dx12 };
+enum class Status { Waiting, Sky, Clock, Fixed, Off, NoSky, SetupFailed, Dx12, NoPass };
 inline std::atomic<Status> source{Status::Waiting};
 inline Status detect(const Settings& config, const Renderer* renderer){
     if(!config.enabled)return Status::Off;
@@ -27,7 +27,8 @@ inline const char* statusText(Status status){
         case Status::Off: return "Shadows off";
         case Status::NoSky: return "Terrain detected  /  No recent sky";
         case Status::SetupFailed: return "Shadow setup failed";
-        case Status::Dx12: return "D3D12 detected  /  Requires D3D11";
+        case Status::Dx12: return "D3D12 device unavailable";
+        case Status::NoPass: return "Terrain detected  /  No shadow pass";
         default: return "Waiting for terrain";
     }
 }

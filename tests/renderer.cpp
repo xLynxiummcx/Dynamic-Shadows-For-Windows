@@ -12,7 +12,21 @@
     } while (false)
 
 #include "scene.hpp"
-int main() {
+int main(int argc,char** argv) {
+    if(argc>1&&std::string_view(argv[1])=="bench"){
+        Ref<Device> gpu;
+        Ref<Context> immediate;
+        CHECK(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,
+                                          D3D11_SDK_VERSION,&gpu,nullptr,&immediate)));
+        settings.cfg.azimuth=90;settings.cfg.elevation=45;settings.cfg.tilt=0;
+        settings.cfg.strength=.8f;settings.cfg.shadowDist=16;settings.resolution=1536;
+        settings.cfg.softness=argc>2?float(atof(argv[2])):.85f;
+        settings.sun.dayCycle=false;
+        settings.syncSun();
+        Renderer renderer;
+        CHECK(renderer.init(immediate.Get())&&renderer.initNative());
+        return testDepthPort(renderer,true,argc>3?argv[3]:nullptr);
+    }
     for (size_t i = 1; i < std::size(shaders); ++i)
         CHECK(memcmp(shaders[i - 1].id, shaders[i].id, 16) < 0);
     wchar_t path[MAX_PATH]{};
